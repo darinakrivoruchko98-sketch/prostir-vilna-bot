@@ -159,13 +159,14 @@ function findEventByButtonText(buttonText, candidateEvents) {
     const parsedSelection = parseEventSelectionFromButtonText(buttonText);
     if (!parsedSelection) return null;
 
-    return candidateEvents.find((eventItem) => (
+    const matches = candidateEvents.filter((eventItem) => (
         normalizeTitle(eventItem.name) === normalizeTitle(parsedSelection.eventName) &&
         eventItem.date.getDate() === parsedSelection.day &&
         eventItem.date.getMonth() === parsedSelection.month &&
         eventItem.date.getHours() === parsedSelection.hour &&
         eventItem.date.getMinutes() === parsedSelection.minute
-    )) || null;
+    ));
+    return matches.length === 1 ? matches[0] : null;
 }
 
 module.exports = {

@@ -3,6 +3,7 @@ const { getAllEvents } = require('../events/store');
 const { getSeatsLeft } = require('../sheets/registration');
 const { formatShortDate, formatTime } = require('../utils/date');
 const { normalizeText } = require('../utils/afisha-day-selection');
+const { addEventButtonMapping } = require('../utils/schedule-event-mapping');
 
 function buildDateKey(date) {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -105,7 +106,7 @@ async function showDateAgenda(bot, chatId, selectedDateKey, selectedDateLabel) {
         msg += `Назва: ${ev.name}\nЧас: ${time}\nМісць залишилось: ${seatsLabel}\n\n`;
         const buttonText = `${ev.name} | ${selectedDateLabel} | ${time} | ${seatsLabel}`;
         buttons.push([{ text: buttonText }]);
-        eventButtonMap[buttonText] = ev.id;
+        addEventButtonMapping(eventButtonMap, buttonText, ev.id);
     }
     buttons.push([{ text: "Повернутися в меню" }]);
 

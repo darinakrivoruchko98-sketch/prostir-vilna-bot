@@ -660,7 +660,7 @@ async function findScheduleRowByEventByNoteTag(event) {
 
 async function findScheduleRowForEvent(event) {
     const byTag = await findScheduleRowByEventByNoteTag(event);
-    if (byTag) return byTag;
+    const matches = [];
 
     for (const scheduleSheet of await getExistingScheduleSheets()) {
         try {
@@ -679,7 +679,7 @@ async function findScheduleRowForEvent(event) {
                 const sameTitle = normalizeTitle(parsedEvent.name) === normalizeTitle(event.name);
                 const sameMinute = Math.abs(parsedEvent.date.getTime() - event.date.getTime()) < 60 * 1000;
                 if (sameTitle && sameMinute) {
-                    return { scheduleSheet, rowIndex: i };
+                    matches.push({ scheduleSheet, rowIndex: i });
                 }
             }
         } catch (e) {
@@ -687,10 +687,26 @@ async function findScheduleRowForEvent(event) {
             if (msg.includes('unable to parse range') || msg.includes('not found')) {
                 continue;
             }
+            logger.error(`Error finding schedule row in sheet ${scheduleSheet}:`, e && e.message ? e.message : e);
+            return null;
         }
     }
 
-    return null;
+    if (matches.length !== 1) {
+        logger.warn(`Cannot uniquely identify schedule row for event: ${event && event.id}`);
+        return null;
+    }
+    const match = matches[0];
+    if (byTag && (byTag.scheduleSheet !== match.scheduleSheet || byTag.rowIndex !== match.rowIndex)) {
+        logger.warn(`Schedule note conflicts with event row: ${event.id}`);
+        return null;
+    }
+    const noteId = extractScheduleNoteEventId(await getScheduleCellNote(match.scheduleSheet, match.rowIndex));
+    if (noteId && noteId !== event.id) {
+        logger.warn(`Schedule row has a different event ID: ${event.id}`);
+        return null;
+    }
+    return match;
 }
 
 async function isRegistrantAlreadyInEventNote(event, registrantProfile) {
@@ -1356,6 +1372,7 @@ module.exports = {
     buildScheduleNoteText,
     decrementSheetRegistration,
     extractScheduleNoteEventId,
+    findScheduleRowForEvent,
     incrementSheetRegistration,
     isRegistrantAlreadyInEventNote,
     parseScheduleNoteSections,

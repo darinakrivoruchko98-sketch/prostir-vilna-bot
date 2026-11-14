@@ -2,6 +2,9 @@
   "name": "vilna-bot",
   "version": "1.0.0",
   "main": "bootstrap.js",
+  "engines": {
+    "node": ">=20 <21"
+  },
   "scripts": {
     "start": "node bootstrap.js",
     "test": "node --test"

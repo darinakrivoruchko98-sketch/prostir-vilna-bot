@@ -1,6 +1,6 @@
 const state = require('../state');
 const { getAllEvents } = require('../events/store');
-const { findEventByButtonText } = require('../events/parser');
+const { resolveEventSelection, addEventButtonMapping } = require('../utils/schedule-event-mapping');
 const { registerAndSyncToSheets, getSeatsLeft } = require('../sheets/registration');
 const { appendEventRegistration } = require('../sheets/registration');
 const { findUserByChatId, resolveKnownUser } = require('../sheets/personal-data');
@@ -9,38 +9,9 @@ const { formatEventDate, formatShortDate, formatTime } = require('../utils/date'
 const { pluralizeEvents } = require('../utils/text');
 const { getUserFacingSheetsMessage } = require('../utils/sheets-errors');
 
-function normalizeSelectionText(text) {
-    return String(text || '')
-        .normalize('NFKD')
-        .replace(/[\p{P}\p{S}]+/gu, ' ')
-        .replace(/\s+/g, ' ')
-        .toLowerCase()
-        .trim();
-}
-
 // Перевіряємо чи натиснута кнопка з заходом (general context, not step 7)
 function handleEventClick(bot, chatId, text, user) {
-    let selectedEvent = null;
-    if (user.eventButtonMap && user.eventButtonMap[text]) {
-        selectedEvent = getAllEvents().find((eventItem) => eventItem.id === user.eventButtonMap[text]) || null;
-    }
-
-    // Fallback для старих клавіатур без мапи (точне співпадіння назва+дата+час)
-    if (!selectedEvent) {
-        selectedEvent = findEventByButtonText(text, getAllEvents());
-    }
-
-    // Legacy fallback (залишаємо на крайній випадок)
-    if (!selectedEvent) {
-        const normalizedInput = normalizeSelectionText(text);
-        selectedEvent = getAllEvents().find((eventItem) => {
-            const normalizedName = normalizeSelectionText(eventItem.name);
-            return normalizedInput.includes(normalizedName) || normalizedName.includes(normalizedInput);
-        });
-    }
-
-    if (!selectedEvent) return null;
-    return selectedEvent;
+    return resolveEventSelection(text, user.eventButtonMap, getAllEvents());
 }
 
 async function showEventDetails(bot, chatId, selectedEvent, user) {
@@ -249,7 +220,7 @@ async function handleChooseMore(bot, chatId, user) {
     }
     const eventButtons = avail.map(event => {
         const buttonText = formatEventButtonText(event, event.seatsLeft);
-        eventButtonMap[buttonText] = event.id;
+        addEventButtonMapping(eventButtonMap, buttonText, event.id);
         return [{ text: buttonText }];
     });
     user.eventButtonMap = eventButtonMap;
@@ -282,7 +253,7 @@ async function handleDali(bot, chatId, user) {
     }
     const eventButtons = avail.map(event => {
         const buttonText = formatEventButtonText(event, event.seatsLeft);
-        eventButtonMap[buttonText] = event.id;
+        addEventButtonMapping(eventButtonMap, buttonText, event.id);
         return [{ text: buttonText }];
     });
     user.eventButtonMap = eventButtonMap;
@@ -335,22 +306,7 @@ async function handleStep7EventClick(bot, chatId, text, user) {
         if (seatsLeft > 0) avail.push(Object.assign({}, ev, { seatsLeft }));
     }
 
-    let selectedEvent = null;
-    if (user.eventButtonMap && user.eventButtonMap[text]) {
-        selectedEvent = avail.find((eventItem) => eventItem.id === user.eventButtonMap[text]) || null;
-    }
-
-    if (!selectedEvent) {
-        selectedEvent = findEventByButtonText(text, avail);
-    }
-
-    if (!selectedEvent) {
-        const normalizedInput = normalizeSelectionText(text);
-        selectedEvent = avail.find((eventItem) => {
-            const normalizedName = normalizeSelectionText(eventItem.name);
-            return normalizedInput.includes(normalizedName) || normalizedName.includes(normalizedInput);
-        });
-    }
+    const selectedEvent = resolveEventSelection(text, user.eventButtonMap, avail);
 
     if (!selectedEvent) return false;
 
@@ -401,7 +357,7 @@ async function handleBackToList(bot, chatId, user) {
     const eventButtonMap = {};
     const eventButtons = availForList.map(event => {
         const buttonText = formatEventButtonText(event, event.seatsLeft);
-        eventButtonMap[buttonText] = event.id;
+        addEventButtonMapping(eventButtonMap, buttonText, event.id);
         return [{ text: buttonText }];
     });
     user.eventButtonMap = eventButtonMap;

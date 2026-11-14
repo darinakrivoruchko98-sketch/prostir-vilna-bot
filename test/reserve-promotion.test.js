@@ -5,6 +5,7 @@ const config = require('../src/config');
 const schedule = require('../src/sheets/schedule');
 const sheets = require('../src/sheets/init');
 const { parseEventFromRow } = require('../src/events/parser');
+const fixtureEvent = parseEventFromRow(['2026-10-20', '18:00', 'Test Event', '0', '0'], null).event;
 
 function createReserveNote(reservists) {
   return [
@@ -12,7 +13,7 @@ function createReserveNote(reservists) {
     '',
     ...reservists.map((person, index) => `${index + 1}. ${person.name} | ${person.phone} | ${person.userId}`),
     '',
-    'EVENT_ID:event-1'
+    `EVENT_ID:${fixtureEvent.id}`
   ].join('\n');
 }
 
@@ -20,7 +21,7 @@ function createRegisteredNote(registrants) {
   return schedule.buildScheduleNoteText({
     registered: registrants,
     registrationsCount: registrants.length,
-    eventId: 'event-1'
+    eventId: fixtureEvent.id
   });
 }
 
@@ -36,9 +37,9 @@ async function withScheduleSheet({ remaining, registrations, registered, reservi
   };
   const batchRequests = [];
   const event = {
-    id: 'event-1',
+    id: fixtureEvent.id,
     name: 'Test Event',
-    date: new Date('2026-10-20T18:00:00Z'),
+    date: fixtureEvent.date,
     seats: remaining + registrations,
     registrations,
     reserveCount: reservists.length

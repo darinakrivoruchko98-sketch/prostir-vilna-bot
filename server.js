@@ -752,58 +752,8 @@ function mergeReminderDuplicates(registrations, isFriend = false) {
     return Array.from(merged.values());
 }
 function resolveCurrentEventForReminderRegistration(registration, eventsById, fallbackEvents) {
-    if (!registration) {
-        return null;
-    }
-
-    const directMatch = registration.eventId ? eventsById.get(String(registration.eventId)) : null;
-    if (directMatch) {
-        return directMatch;
-    }
-
-    const registrationName = normalizeTitle(registration.eventName || '');
-    if (!registrationName) {
-        return null;
-    }
-
-    const registrationDate = registration.eventDate instanceof Date
-        ? registration.eventDate
-        : new Date(registration.eventDate);
-    const hasRegistrationDate = registrationDate instanceof Date && !Number.isNaN(registrationDate.getTime());
-
-    let bestMatch = null;
-    let bestScore = Number.POSITIVE_INFINITY;
-
-    for (const event of fallbackEvents) {
-        if (!event || !event.date) {
-            continue;
-        }
-
-        if (normalizeTitle(event.name) !== registrationName) {
-            continue;
-        }
-
-        const score = hasRegistrationDate
-            ? Math.abs(event.date.getTime() - registrationDate.getTime())
-            : event.date.getTime();
-
-        if (score < bestScore) {
-            bestScore = score;
-            bestMatch = event;
-        }
-    }
-
-    if (!bestMatch) {
-        return null;
-    }
-
-    // Підбираємо лише найближчий однойменний захід у межах 36 годин,
-    // щоб не переприв'язати реєстрацію до іншої дати.
-    if (hasRegistrationDate && bestScore > 36 * 60 * 60 * 1000) {
-        return null;
-    }
-
-    return bestMatch;
+    return require('./src/utils/schedule-event-mapping')
+        .resolveCurrentEventForReminderRegistration(registration, eventsById);
 }
 
 function normalizeReminderRegistration(raw) {
@@ -1922,14 +1872,6 @@ function syncReminderRegistrationsWithEvents() {
     }
 }
 
-function normalizeEventTitleForScheduleDiff(value) {
-    return String(value || '')
-        .toLowerCase()
-        .replace(/[^a-zа-яіїєґ0-9\s]/giu, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-}
-
 function getScheduleEventSourceKey(event) {
     const sheetName = String(event && event.scheduleSheetName || '').trim();
     const rowNumber = Number(event && event.scheduleRowNumber);
@@ -1942,128 +1884,8 @@ function getScheduleEventSourceKey(event) {
 }
 
 function buildLikelyEditedEventMap(previousEvents, currentEvents) {
-    const mapping = new Map();
-    const currentById = new Map((currentEvents || []).map((event) => [event.id, event]));
-    const currentBySourceKey = new Map();
-    const unmatchedCurrent = new Map();
-
-    for (const event of currentEvents || []) {
-        unmatchedCurrent.set(event.id, event);
-
-        const sourceKey = getScheduleEventSourceKey(event);
-        if (sourceKey) {
-            currentBySourceKey.set(sourceKey, event);
-        }
-    }
-
-    for (const prevEvent of previousEvents || []) {
-        const sourceKey = getScheduleEventSourceKey(prevEvent);
-        const sourceMatch = sourceKey ? currentBySourceKey.get(sourceKey) : null;
-        if (sourceMatch) {
-            mapping.set(prevEvent.id, sourceMatch);
-            unmatchedCurrent.delete(sourceMatch.id);
-            currentBySourceKey.delete(sourceKey);
-            continue;
-        }
-
-        const exactMatch = currentById.get(prevEvent && prevEvent.id);
-        if (!exactMatch) {
-            continue;
-        }
-        mapping.set(prevEvent.id, exactMatch);
-        unmatchedCurrent.delete(exactMatch.id);
-    }
-
-    const titleBuckets = new Map();
-    for (const event of unmatchedCurrent.values()) {
-        const titleKey = normalizeEventTitleForScheduleDiff(event && event.name);
-        if (!titleKey) {
-            continue;
-        }
-        if (!titleBuckets.has(titleKey)) {
-            titleBuckets.set(titleKey, []);
-        }
-        titleBuckets.get(titleKey).push(event);
-    }
-
-    for (const prevEvent of previousEvents || []) {
-        if (!prevEvent || mapping.has(prevEvent.id)) {
-            continue;
-        }
-
-        const titleKey = normalizeEventTitleForScheduleDiff(prevEvent.name);
-        if (!titleKey) {
-            continue;
-        }
-
-        const candidates = titleBuckets.get(titleKey) || [];
-        if (candidates.length === 0) {
-            continue;
-        }
-
-        let bestIndex = 0;
-        let bestScore = Number.POSITIVE_INFINITY;
-        const prevTime = prevEvent.date instanceof Date ? prevEvent.date.getTime() : Number.NaN;
-
-        for (let i = 0; i < candidates.length; i += 1) {
-            const candidate = candidates[i];
-            const candidateTime = candidate && candidate.date instanceof Date ? candidate.date.getTime() : Number.NaN;
-            const score = Number.isFinite(prevTime) && Number.isFinite(candidateTime)
-                ? Math.abs(candidateTime - prevTime)
-                : 0;
-            if (score < bestScore) {
-                bestScore = score;
-                bestIndex = i;
-            }
-        }
-
-        const [matchedEvent] = candidates.splice(bestIndex, 1);
-        if (matchedEvent) {
-            mapping.set(prevEvent.id, matchedEvent);
-            if (candidates.length === 0) {
-                titleBuckets.delete(titleKey);
-            }
-            unmatchedCurrent.delete(matchedEvent.id);
-        }
-    }
-
-    // Останній fallback: якщо адмін одночасно змінив рядок, назву та час,
-    // пробуємо зіставити за найближчим часом у межах доби.
-    for (const prevEvent of previousEvents || []) {
-        if (!prevEvent || mapping.has(prevEvent.id) || !(prevEvent.date instanceof Date)) {
-            continue;
-        }
-
-        let bestCandidate = null;
-        let bestScore = Number.POSITIVE_INFINITY;
-        const prevTime = prevEvent.date.getTime();
-
-        for (const candidate of unmatchedCurrent.values()) {
-            if (!candidate || !(candidate.date instanceof Date)) {
-                continue;
-            }
-
-            const sameYear = candidate.date.getFullYear() === prevEvent.date.getFullYear();
-            const sameMonth = candidate.date.getMonth() === prevEvent.date.getMonth();
-            const sameDay = candidate.date.getDate() === prevEvent.date.getDate();
-            if (!(sameYear && sameMonth && sameDay)) {
-                continue;
-            }
-
-            const score = Math.abs(candidate.date.getTime() - prevTime);
-            if (score < bestScore) {
-                bestScore = score;
-                bestCandidate = candidate;
-            }
-        }
-
-        if (bestCandidate && bestScore <= 12 * 60 * 60 * 1000) {
-            mapping.set(prevEvent.id, bestCandidate);
-            unmatchedCurrent.delete(bestCandidate.id);
-        }
-    }
-
-    return mapping;
+    return require('./src/utils/schedule-event-mapping')
+        .buildLikelyEditedEventMap(previousEvents, currentEvents);
 }
 
 function remapReminderRegistrationsToUpdatedEvents(eventMap) {
@@ -3031,51 +2853,9 @@ function formatEventDetails(event) {
 }
 
 function resolveAfishaEventIdFromButtonText(user, text) {
-    if (!user || !user.eventButtonMap || !text) {
-        return null;
-    }
-
-    if (user.eventButtonMap[text]) {
-        return user.eventButtonMap[text];
-    }
-
-    const normalizedInput = normalizeCommandText(text);
-    for (const [buttonText, eventId] of Object.entries(user.eventButtonMap)) {
-        if (normalizeCommandText(buttonText) === normalizedInput) {
-            return eventId;
-        }
-    }
-
-    const parts = String(text).split('|').map((part) => String(part || '').trim());
-    if (parts.length >= 2) {
-        const titleKey = normalizeTitle(parts[0]);
-        const parsedTime = normalizeTimeValue(parts[1]);
-        if (titleKey && parsedTime) {
-            const matchedEvent = getAllEvents().find((eventItem) => {
-                return normalizeTitle(eventItem.name) === titleKey && formatSheetTime(eventItem.date) === parsedTime.text;
-            });
-
-            if (matchedEvent) {
-                return matchedEvent.id;
-            }
-        }
-    }
-
-    const candidateEventIds = Object.values(user.eventButtonMap);
-    const candidateEvents = candidateEventIds
-        .map((eventId) => getAllEvents().find((eventItem) => eventItem.id === eventId))
-        .filter(Boolean);
-
-    const partialMatches = candidateEvents.filter((eventItem) => {
-        const normalizedEventName = normalizeCommandText(eventItem.name);
-        return normalizedInput.includes(normalizedEventName) || normalizedEventName.includes(normalizedInput);
-    });
-
-    if (partialMatches.length === 1) {
-        return partialMatches[0].id;
-    }
-
-    return null;
+    const event = require('./src/utils/schedule-event-mapping')
+        .resolveEventSelection(text, user && user.eventButtonMap, getAllEvents());
+    return event ? event.id : null;
 }
 
 function getAfishaDaysKeyboard() {
@@ -3269,7 +3049,7 @@ async function showDayAgenda(chatId, dayName) {
     const eventButtonMap = {};
     for (const { event, summary } of eventSummaries) {
         buttons.push([{ text: summary.buttonText }]);
-        eventButtonMap[summary.buttonText] = event.id;
+        require('./src/utils/schedule-event-mapping').addEventButtonMapping(eventButtonMap, summary.buttonText, event.id);
     }
     buttons.push([{ text: NAVIGATION_BUTTONS.backToDays }]);
 
@@ -3642,12 +3422,12 @@ async function incrementSheetRegistration(event, fallbackRegistrant) {
 
 async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
     if (!event || !sheetsClient || !SPREADSHEET_ID) {
-        return;
+        throw new Error('Не вдалося скасувати реєстрацію: немає заходу або підключення до розкладу');
     }
 
     const match = await findScheduleRowByEvent(event);
     if (!match) {
-        return;
+        throw new Error('Не вдалося однозначно визначити рядок заходу для скасування');
     }
 
     const registrationsCount = Number.isFinite(event.registrations) ? event.registrations : 0;
@@ -4099,14 +3879,15 @@ async function findScheduleRowByEvent(event) {
     const eventLabel = event.name || event.id || 'unknown event';
     console.log(`[registration] searching schedule row for event "${eventLabel}"`);
 
-    const markerMatch = await findScheduleRowByEventByNoteTag(event);
-    if (markerMatch) {
-        console.log(`[registration] matched schedule row by note tag for event "${eventLabel}"`, markerMatch);
-        return markerMatch;
-    }
-
     const eventDate = event.date instanceof Date ? event.date : new Date(event.date);
+    if (Number.isNaN(eventDate.getTime()) || !event.name ||
+        event.id !== `${event.name.replace(/\s+/g, '_')}_${formatSheetDate(eventDate)}_${formatSheetTime(eventDate)}`) {
+        console.warn(`[registration] invalid event ID for "${eventLabel}"`);
+        return null;
+    }
     const scheduleIndex = await getCachedScheduleIndex();
+    const markerMatch = await findScheduleRowByEventByNoteTag(event);
+    const matches = [];
 
     for (const scheduleSheet of SCHEDULE_SHEET_CANDIDATES) {
         const rows = scheduleIndex.rowsBySheet.get(scheduleSheet) || [];
@@ -4124,15 +3905,27 @@ async function findScheduleRowByEvent(event) {
             const sameTitle = normalizeTitle(parsedEvent.name) === normalizeTitle(event.name);
             const sameTime = parsedEvent.date.getTime() === eventDate.getTime();
             if (sameTitle && sameTime) {
-                console.log(`[registration] matched schedule row by content for event "${eventLabel}"`, {
-                    sheet: scheduleSheet,
-                    rowIndex: rowIndex + 1
-                });
-                return { scheduleSheet, rowIndex };
+                matches.push({ scheduleSheet, rowIndex });
             }
         }
     }
 
+    if (matches.length === 1) {
+        const match = matches[0];
+        const noteMap = scheduleIndex.noteEventIdsBySheet.get(match.scheduleSheet);
+        const conflictingMarker = noteMap && Array.from(noteMap.entries())
+            .some(([id, rowIndex]) => rowIndex === match.rowIndex && id !== event.id);
+        if (conflictingMarker || (markerMatch && (markerMatch.scheduleSheet !== match.scheduleSheet || markerMatch.rowIndex !== match.rowIndex))) {
+            console.warn(`[registration] conflicting schedule note for event "${eventLabel}"`);
+            return null;
+        }
+        return match;
+    }
+
+    if (matches.length > 1) {
+        console.warn(`[registration] ambiguous schedule rows for event "${eventLabel}"`);
+        return null;
+    }
     console.warn(`[registration] schedule row not found for event "${eventLabel}"`);
     return null;
 }
@@ -5958,6 +5751,7 @@ async function loadEventsFromSheetOnce() {
         // Очистити поточні заходи перед завантаженням
         events = [];
         const seen = new Set();
+        const ambiguousEventIds = new Set();
         let dateContext = null;
         const nowForDebug = new Date();
 
@@ -5982,6 +5776,8 @@ async function loadEventsFromSheetOnce() {
             }
 
             if (seen.has(ev.id)) {
+                ambiguousEventIds.add(ev.id);
+                console.warn(`[schedule] duplicate event ID; event is unavailable: ${ev.id}`);
                 continue;
             }
 
@@ -5998,6 +5794,10 @@ async function loadEventsFromSheetOnce() {
             }
         }
 
+        if (ambiguousEventIds.size > 0) {
+            events = events.filter((event) => !ambiguousEventIds.has(event.id));
+        }
+
         if (events.length === 0) {
             console.warn(`⚠️ Розклад прочитано, але заходів не знайдено. Перевірте дані у листі ${SCHEDULE_SHEET_NAME}.`);
         }
@@ -6008,6 +5808,10 @@ async function loadEventsFromSheetOnce() {
 
         const previousEvents = Array.from(previousEventsById.values());
         const eventRemap = buildLikelyEditedEventMap(previousEvents, events);
+        const unmatchedPrevious = previousEvents.filter((event) => event && event.id && !eventRemap.has(event.id));
+        if (scheduleChanged && unmatchedPrevious.length > 0) {
+            console.warn(`[schedule] ${unmatchedPrevious.length} попередніх заходів не зіставлено за ID; реєстрації не переприв'язано.`);
+        }
         const editedEvents = previousEvents
             .map((previousEvent) => {
                 const currentEvent = eventRemap.get(previousEvent.id);
@@ -6045,6 +5849,8 @@ async function loadEventsFromSheetOnce() {
         const cancelledEvents = previousEvents.filter((event) => {
             if (!event || !(event.date instanceof Date) || event.date <= now) return false;
             if (eventRemap.has(event.id)) return false;
+            if (ambiguousEventIds.has(event.id)) return false;
+            if (events.some((current) => !previousEventsById.has(current.id))) return false;
             const sourceKey = getScheduleEventSourceKey(event);
             // Якщо рядок все ще має якийсь захід — адміністратор просто відредагував,
             // не видаляв; не надсилаємо сповіщення
@@ -7182,6 +6988,10 @@ async function unregisterFromEventUnlocked(chatId, eventId) {
     const registration = userEventRegistrations[chatId][regIndex];
     // Оновлюємо лічильник в пам'яті (seats = місткість, не чіпаємо)
     const event = events.find(e => e.id === eventId);
+    if (!event) {
+        console.warn(`[registration] cannot cancel missing event ID: ${eventId}`);
+        return { status: 'failed', eventName: registration.eventName, mode: 'registration' };
+    }
     if (event) {
         event.registrations = Math.max(0, (event.registrations || 1) - 1);
 
@@ -12509,6 +12319,10 @@ bot.on('message', async (msg) => {
         if (selectedEventId) {
             selectedEvent = getAllEvents().find((eventItem) => eventItem.id === selectedEventId) || null;
         }
+        if (!selectedEvent && user.eventButtonMap && Object.prototype.hasOwnProperty.call(user.eventButtonMap, text)) {
+            await bot.sendMessage(chatId, '⚠️ Ця кнопка застаріла. Відкрийте афішу та оберіть захід ще раз.');
+            return;
+        }
         if (selectedEvent) {
             const seatsLeft = await getSeatsLeft(selectedEvent.id);
 
@@ -12904,7 +12718,7 @@ bot.on('message', async (msg) => {
             const registrationsLabel = `👥 ${formatPeopleCount(Math.max(0, Number(event.registrations) || 0))}`;
             const reserveLabel = `🕓 ${formatPeopleCount(Math.max(0, Number(event.reserveCount) || 0))}`;
             const buttonText = `${event.name} | ${formatEventDate(event.date)} | 💺 ${formatSeatsCount(event.seatsLeft)} | ${registrationsLabel} | ${reserveLabel}`;
-            eventButtonMap[buttonText] = event.id;
+            require('./src/utils/schedule-event-mapping').addEventButtonMapping(eventButtonMap, buttonText, event.id);
             return [{ text: buttonText }];
         });
         user.eventButtonMap = eventButtonMap;

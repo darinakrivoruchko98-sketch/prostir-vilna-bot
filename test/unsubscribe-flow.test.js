@@ -26,6 +26,9 @@ test('decrementSheetRegistration removes a registrant from the schedule note and
             },
             values: {
                 get: async (args) => {
+                    if (args && args.range === 'Розклад!A:E') {
+                        return { data: { values: [['2026-08-11', '18:00', 'Test Event', '5', '10']] } };
+                    }
                     if (args && args.range && args.range.includes('D1:E1')) {
                         return { data: { values: [['5', '10']] } };
                     }
@@ -96,6 +99,9 @@ test('decrementSheetRegistration keeps the remaining registrants in the note whe
             },
             values: {
                 get: async (args) => {
+                    if (args && args.range === 'Розклад!A:E') {
+                        return { data: { values: [['2026-08-11', '18:00', 'Test Event', '5', '6']] } };
+                    }
                     if (args && args.range && args.range.includes('D1:E1')) {
                         return { data: { values: [['5', '6']] } };
                     }
@@ -182,6 +188,41 @@ test('incrementSheetRegistration updates the matching row when the event note ha
         assert.equal(updates.length, 1);
         assert.equal(updates[0].range, 'Розклад!D3:E3');
         assert.deepEqual(updates[0].requestBody.values[0], [0, 4]);
+    } finally {
+        state.sheetsClient = originalSheetsClient;
+        config.SPREADSHEET_ID = originalSpreadsheetId;
+    }
+});
+
+test('incrementSheetRegistration refuses a conflicting event ID in the selected row', async () => {
+    const originalSheetsClient = state.sheetsClient;
+    const originalSpreadsheetId = config.SPREADSHEET_ID;
+    const updates = [];
+    state.sheetsClient = {
+        spreadsheets: {
+            get: async (args) => {
+                if (args.fields && args.fields.includes('sheets(properties(sheetId,title))')) {
+                    return { data: { sheets: [{ properties: { sheetId: 7, title: 'Розклад' } }] } };
+                }
+                return { data: { sheets: [{ data: [{ rowData: [{ values: [{ note: 'EVENT_ID:another-event' }] }] }] }] } };
+            },
+            values: {
+                get: async (args) => args.range === 'Розклад!A:E'
+                    ? { data: { values: [['2026-10-03', '19:00', 'Target Event', '1', '3']] } }
+                    : { data: { values: [] } },
+                update: async (args) => updates.push(args),
+            },
+            batchUpdate: async () => {},
+        },
+    };
+    config.SPREADSHEET_ID = 'spreadsheet-123';
+    try {
+        const result = await incrementSheetRegistration(
+            { id: 'target-event', name: 'Target Event', date: new Date('2026-10-03T19:00:00Z') },
+            { userId: '42', name: 'Alice', phone: '380123' }
+        );
+        assert.equal(result, false);
+        assert.equal(updates.length, 0);
     } finally {
         state.sheetsClient = originalSheetsClient;
         config.SPREADSHEET_ID = originalSpreadsheetId;

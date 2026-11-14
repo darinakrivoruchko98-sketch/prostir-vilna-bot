@@ -1,7 +1,7 @@
 const state = require('../state');
 const config = require('../config');
-const { formatEventDate } = require('../utils/date');
-const { incrementSheetRegistration, getScheduleEventSeatState } = require('./schedule');
+const { formatEventDate, formatSheetDate, formatSheetTime } = require('../utils/date');
+const { incrementSheetRegistration, getScheduleEventSeatState, findScheduleRowForEvent } = require('./schedule');
 
 function normalizeRegistrationName(value) {
     return String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
@@ -53,7 +53,7 @@ function matchesRegistrationEntry(entry, eventId, registrantInfo = {}, fallbackU
     const entryPhone = normalizeRegistrationPhone(entry && entry.registrantPhone || '');
     const entryUserId = normalizeRegistrationUserId(entry && entry.userId || entry && entry.chatId || '');
 
-    const sameEvent = !eventId || !entryEventId || entryEventId === String(eventId || '');
+    const sameEvent = Boolean(eventId && entryEventId && entryEventId === String(eventId));
     if (!sameEvent) return false;
 
     if (targetUserId && entryUserId && targetUserId === entryUserId) return true;
@@ -125,7 +125,17 @@ async function removeEventRegistration(user, event, registrantInfo = {}) {
     const targetName = normalizeRegistrationName(profile.name);
     const targetPhone = normalizeRegistrationPhone(profile.phone);
     const targetEventName = String(event && event.name ? event.name : '').trim();
-    const targetEventDate = event && event.date ? formatEventDate(event.date) : '';
+    const eventDate = event && event.date instanceof Date ? event.date : null;
+    if (!event || !event.id || !targetEventName || !eventDate || Number.isNaN(eventDate.getTime()) || (!targetName && !targetPhone)) {
+        console.warn('removeEventRegistration: insufficient event or participant identity');
+        return false;
+    }
+    const expectedEventId = `${targetEventName.replace(/\s+/g, '_')}_${formatSheetDate(eventDate)}_${formatSheetTime(eventDate)}`;
+    if (event.id !== expectedEventId) {
+        console.warn('removeEventRegistration: event ID does not match event details');
+        return false;
+    }
+    const targetEventDate = `${formatEventDate(eventDate)} ${eventDate.getFullYear()}`;
 
     try {
         const resp = await state.sheetsClient.spreadsheets.values.get({
@@ -143,15 +153,21 @@ async function removeEventRegistration(user, event, registrantInfo = {}) {
             const rowEventDate = String(row[4] || '').trim();
             const nameMatches = targetName && normalizeRegistrationName(rowName) === targetName;
             const phoneMatches = targetPhone && rowPhone === targetPhone;
-            const eventNameMatches = !targetEventName || !rowEventName || normalizeRegistrationName(rowEventName) === normalizeRegistrationName(targetEventName);
-            const dateMatches = !targetEventDate || !rowEventDate || normalizeRegistrationDateValue(rowEventDate) === normalizeRegistrationDateValue(targetEventDate) || normalizeRegistrationDateValue(rowEventDate) === normalizeRegistrationDateValue(formatEventDate(event.date));
-            const eventMatches = eventNameMatches || dateMatches;
-            if ((nameMatches || phoneMatches) && eventMatches) {
+            const identityMatches = targetPhone
+                ? phoneMatches && (!targetName || nameMatches)
+                : nameMatches;
+            const eventNameMatches = rowEventName && normalizeRegistrationName(rowEventName) === normalizeRegistrationName(targetEventName);
+            const dateMatches = rowEventDate && normalizeRegistrationDateValue(rowEventDate) === normalizeRegistrationDateValue(targetEventDate);
+            if (identityMatches && eventNameMatches && dateMatches) {
                 rowsToDelete.push(index);
             }
         }
 
         if (rowsToDelete.length === 0) {
+            return false;
+        }
+        if (rowsToDelete.length > 1) {
+            console.warn('removeEventRegistration: multiple matching rows; refusing ambiguous cancellation');
             return false;
         }
 
@@ -220,7 +236,7 @@ async function appendEventRegistration(user, event, registrantInfo) {
         name,
         phone,
         (event && event.name) || '',
-        formatEventDate(event && event.date),
+        `${formatEventDate(event && event.date)} ${event.date.getFullYear()}`,
     ];
 
     try {
@@ -240,9 +256,13 @@ async function appendEventRegistration(user, event, registrantInfo) {
 }
 
 async function registerAndSyncToSheets(user, event, registrantInfo) {
+    if (!event || !state.sheetsClient || !await findScheduleRowForEvent(event)) {
+        throw new Error('Не вдалося однозначно визначити захід у розкладі для реєстрації');
+    }
     await appendEventRegistration(user, event, registrantInfo);
-    if (event && state.sheetsClient) {
-        await incrementSheetRegistration(event, registrantInfo || { name: user.name, phone: user.phone });
+    const updated = await incrementSheetRegistration(event, registrantInfo || { name: user.name, phone: user.phone });
+    if (!updated) {
+        throw new Error('Не вдалося оновити реєстрацію заходу в розкладі');
     }
 }
 
