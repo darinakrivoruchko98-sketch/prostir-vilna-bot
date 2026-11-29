@@ -35,6 +35,10 @@ const { isAdminUserId } = require('./src/utils/admin-access');
 const { buildAgendaEventSummary } = require('./src/utils/event-display');
 const scheduleSheetUtils = require('./src/sheets/schedule');
 const registrationSheetUtils = require('./src/sheets/registration');
+const {
+    isBirthYearReserveOnly,
+    isBirthYearEligibleForMainList
+} = require('./src/utils/birth-registration-rule');
 
 const TOKEN = process.env.TOKEN || process.env.TELEGRAM_BOT_TOKEN || config.TOKEN;
 const PORT = process.env.PORT || 8080;
@@ -356,6 +360,8 @@ let users = {};
 let knownUsers = {}; // Кеш з персональними даними користувачів (ім'я, телефон)
 let appealMessagesMap = {}; // Мапа: message_id звернення в групі → chatId користувача
 let events = []; // масив для зберігання заходів
+sharedState.users = users;
+sharedState.knownUsers = knownUsers;
 let userEventRegistrations = {}; // Мапа: chatId → [{eventId, eventName, eventDate, reminded24h: false, reminded1h: false}]
 let friendEventRegistrations = {}; // Мапа: chatId → [{registrationKey, eventId, eventName, eventDate, registrantName, registrantPhone}]
 let userEventReserveRegistrations = {}; // Мапа: chatId → [{eventId, eventName, eventDate, registrantName, registrantPhone}]
@@ -380,6 +386,7 @@ const FEEDBACK_BUTTON_NO = '❌ Ні, дякую';
 let seenChatIds = new Set();
 let dailyFeedbackCandidatesByDate = {};
 let feedbackRequestStatusByDate = {};
+let dailyAttendanceStatusByDate = {};
 const pendingManualNoteConfirmationTimers = new Map();
 const SHEET_LOOKUP_CACHE_TTL_MS = Number(process.env.SHEET_LOOKUP_CACHE_TTL_MS || 30000);
 const sheetLookupCache = new Map();
@@ -926,6 +933,31 @@ function getFeedbackStatus(chatId, dateKey) {
     return String((feedbackRequestStatusByDate[dateKey] || {})[chatKey] || '');
 }
 
+function buildAttendanceStatusKey(chatId, eventId) {
+    const chatKey = String(chatId || '').trim();
+    const eventKey = String(eventId || '').trim();
+    return chatKey && eventKey ? `${chatKey}:${eventKey}` : '';
+}
+
+function setAttendanceStatus(chatId, eventDate, eventId, status) {
+    const dateKey = formatDateKeyInAppTimeZone(eventDate);
+    const statusKey = buildAttendanceStatusKey(chatId, eventId);
+    if (!dateKey || !statusKey) return;
+    if (!dailyAttendanceStatusByDate[dateKey]) {
+        dailyAttendanceStatusByDate[dateKey] = {};
+    }
+    if (status === 'attended' || status === 'not-attended') {
+        dailyAttendanceStatusByDate[dateKey][statusKey] = status;
+    }
+}
+
+function getAttendanceStatus(chatId, eventDate, eventId) {
+    const dateKey = formatDateKeyInAppTimeZone(eventDate);
+    const statusKey = buildAttendanceStatusKey(chatId, eventId);
+    if (!dateKey || !statusKey) return '';
+    return String((dailyAttendanceStatusByDate[dateKey] || {})[statusKey] || '');
+}
+
 function getPendingFeedbackDateForChat(chatId) {
     const chatKey = String(chatId || '').trim();
     if (!chatKey) return '';
@@ -992,8 +1024,31 @@ function normalizeFeedbackState() {
         return result;
     };
 
+    const normalizeAttendanceByDate = (input) => {
+        const result = {};
+        for (const [dateKey, byEventAndChat] of Object.entries(input || {})) {
+            const normalizedDateKey = String(dateKey || '').trim();
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDateKey)) continue;
+            if (!byEventAndChat || typeof byEventAndChat !== 'object') continue;
+
+            const bucket = {};
+            for (const [statusKey, status] of Object.entries(byEventAndChat)) {
+                const normalizedStatus = String(status || '').trim();
+                if (!String(statusKey || '').includes(':')) continue;
+                if (normalizedStatus !== 'attended' && normalizedStatus !== 'not-attended') continue;
+                bucket[String(statusKey)] = normalizedStatus;
+            }
+
+            if (Object.keys(bucket).length > 0) {
+                result[normalizedDateKey] = bucket;
+            }
+        }
+        return result;
+    };
+
     dailyFeedbackCandidatesByDate = normalizeEventsByDate(dailyFeedbackCandidatesByDate);
     feedbackRequestStatusByDate = normalizeStatusesByDate(feedbackRequestStatusByDate);
+    dailyAttendanceStatusByDate = normalizeAttendanceByDate(dailyAttendanceStatusByDate);
 }
 
 function pruneFeedbackState(referenceDate = new Date()) {
@@ -1011,6 +1066,12 @@ function pruneFeedbackState(referenceDate = new Date()) {
     for (const dateKey of Object.keys(feedbackRequestStatusByDate || {})) {
         if (dateKey < oldestAllowedKey) {
             delete feedbackRequestStatusByDate[dateKey];
+        }
+    }
+
+    for (const dateKey of Object.keys(dailyAttendanceStatusByDate || {})) {
+        if (dateKey < oldestAllowedKey) {
+            delete dailyAttendanceStatusByDate[dateKey];
         }
     }
 }
@@ -1079,6 +1140,7 @@ function loadReminderStateFromDisk() {
         if (meta && typeof meta === 'object') {
             dailyFeedbackCandidatesByDate = meta.dailyFeedbackCandidatesByDate || {};
             feedbackRequestStatusByDate = meta.feedbackRequestStatusByDate || {};
+            dailyAttendanceStatusByDate = meta.dailyAttendanceStatusByDate || {};
         }
 
         normalizeFeedbackState();
@@ -1221,15 +1283,45 @@ async function showUserRemindersOverview(chatId, user) {
     await restoreUserRegistrationsFromSheet(chatId, user);
     const reminderSettings = getReminderSettingsForChat(chatId);
     const now = new Date();
-    const userRegistrations = (userEventRegistrations[chatId] || []).filter((registration) => {
-        if (!registration || !registration.eventDate) return false;
-        const eventDate = registration.eventDate instanceof Date
-            ? registration.eventDate
-            : new Date(registration.eventDate);
-        return !Number.isNaN(eventDate.getTime()) && eventDate > now;
-    });
+    const noteIndex = await buildScheduleEventNoteIndex(true);
+    const allEvents = getAllEvents();
+    const eventsById = new Map(allEvents.map((event) => [event.id, event]));
+    const userRegistrations = [];
+    const reserveRegistrations = [];
+    const seenConfirmedIds = new Set();
+    const seenReserveIds = new Set();
 
-    if (userRegistrations.length === 0) {
+    for (const registration of mergeReminderDuplicates(userEventRegistrations[chatId] || [], false)) {
+        const event = resolveCurrentEventForReminderRegistration(registration, eventsById, allEvents);
+        if (!event || !event.date || event.date <= now) continue;
+        const status = await getVerifiedReminderStatus(chatId, registration, event, noteIndex);
+        if (status === 'confirmed' && !seenConfirmedIds.has(event.id)) {
+            seenConfirmedIds.add(event.id);
+            userRegistrations.push({
+                ...registration,
+                eventId: event.id,
+                eventName: event.name,
+                eventDate: event.date
+            });
+        }
+    }
+
+    for (const registration of mergeReminderDuplicates(userEventReserveRegistrations[chatId] || [], false)) {
+        const event = resolveCurrentEventForReminderRegistration(registration, eventsById, allEvents);
+        if (!event || !event.date || event.date <= now) continue;
+        const status = await getVerifiedReminderStatus(chatId, registration, event, noteIndex);
+        if (status === 'reserve' && !seenReserveIds.has(event.id) && !seenConfirmedIds.has(event.id)) {
+            seenReserveIds.add(event.id);
+            reserveRegistrations.push({
+                ...registration,
+                eventId: event.id,
+                eventName: event.name,
+                eventDate: event.date
+            });
+        }
+    }
+
+    if (userRegistrations.length === 0 && reserveRegistrations.length === 0) {
         await bot.sendMessage(chatId,
             "📅 У вас немає запланованих заходів.\n\n" +
             "Зареєструйтесь на захід через меню «Афіша заходів», і ми нагадаємо вам про нього! 🩵\n\n" +
@@ -1253,7 +1345,10 @@ async function showUserRemindersOverview(chatId, user) {
         const rightDate = b.eventDate instanceof Date ? b.eventDate : new Date(b.eventDate);
         return leftDate - rightDate;
     });
-    let message = "📅 <b>Ваші майбутні заходи:</b>\n\n";
+    let message = '';
+    if (sortedEvents.length > 0) {
+        message += "📅 <b>Ваші майбутні підтверджені заходи:</b>\n\n";
+    }
 
     sortedEvents.forEach((reg, index) => {
         const eventDate = reg.eventDate instanceof Date ? reg.eventDate : new Date(reg.eventDate);
@@ -1294,6 +1389,33 @@ async function showUserRemindersOverview(chatId, user) {
         }
         message += '\n';
     });
+
+    if (reserveRegistrations.length > 0) {
+        message += "🕓 <b>Ви в резерві на майбутні заходи:</b>\n\n";
+        for (const reservation of [...reserveRegistrations].sort((a, b) => {
+            const leftDate = a.eventDate instanceof Date ? a.eventDate : new Date(a.eventDate);
+            const rightDate = b.eventDate instanceof Date ? b.eventDate : new Date(b.eventDate);
+            return leftDate - rightDate;
+        })) {
+            const eventDate = reservation.eventDate instanceof Date
+                ? reservation.eventDate
+                : new Date(reservation.eventDate);
+            const dateStr = eventDate.toLocaleDateString('uk-UA', {
+                weekday: 'long',
+                day: 'numeric',
+                month: 'long',
+                timeZone: APP_TIME_ZONE
+            });
+            const timeStr = eventDate.toLocaleTimeString('uk-UA', {
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZone: APP_TIME_ZONE
+            });
+            message += `• <b>${reservation.eventName}</b>\n`;
+            message += `  🕐 ${dateStr} о ${timeStr}\n`;
+            message += `  Ви перебуваєте в резерві, а не в підтверджених учасниках.\n\n`;
+        }
+    }
 
     message += "\n🔔 <b>Автоматичні нагадування:</b>\n";
     message += `${reminderSettings.enabled ? '✅' : '❌'} Загальні нагадування\n`;
@@ -1477,10 +1599,12 @@ function saveReminderStateToDisk() {
 
         const hasFeedbackCandidates = Object.keys(dailyFeedbackCandidatesByDate || {}).length > 0;
         const hasFeedbackStatuses = Object.keys(feedbackRequestStatusByDate || {}).length > 0;
-        if (hasFeedbackCandidates || hasFeedbackStatuses) {
+        const hasAttendanceStatuses = Object.keys(dailyAttendanceStatusByDate || {}).length > 0;
+        if (hasFeedbackCandidates || hasFeedbackStatuses || hasAttendanceStatuses) {
             payload[REMINDERS_STATE_META_KEY] = {
                 dailyFeedbackCandidatesByDate,
-                feedbackRequestStatusByDate
+                feedbackRequestStatusByDate,
+                dailyAttendanceStatusByDate
             };
         }
 
@@ -2321,32 +2445,13 @@ async function notifyRegistrantAboutRegistration(registrarChatId, event, registr
     });
 
     const recipientChatIdStr = String(recipientChatId || '').trim();
-    if (!recipientChatIdStr || recipientChatIdStr === fallbackChatId) {
+    if (!recipientChatIdStr) {
         return;
     }
 
-    const eventName = String((event && event.name) || '').trim() || 'обраний захід';
-    const eventDate = event && event.date instanceof Date ? event.date : null;
-
-    let details = `📌 ${eventName}`;
-    if (eventDate) {
-        const dateStr = eventDate.toLocaleDateString('uk-UA', {
-            weekday: 'long',
-            day: 'numeric',
-            month: 'long',
-            timeZone: APP_TIME_ZONE
-        });
-        const timeStr = eventDate.toLocaleTimeString('uk-UA', {
-            hour: '2-digit',
-            minute: '2-digit',
-            timeZone: APP_TIME_ZONE
-        });
-        details += `\n🕐 ${dateStr} о ${timeStr}`;
-    }
-
-    const prefix = reserveMode
-        ? '🕓 <b>Вас додано в резерв на захід</b>'
-        : '✅ <b>Вас зареєстровано на захід</b>';
+    const message = reserveMode
+        ? 'Дякуємо за інтерес до заходів простору "Вільна"!\n\nПоки що немає вільних місць для основної реєстрації. Вас додано до резервного списку.\n\nЯкщо з\'явиться можливість участі, ми повідомимо вас додатково'
+        : 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!';
 
     const notification = {
         chatId: recipientChatIdStr,
@@ -2361,7 +2466,7 @@ async function notifyRegistrantAboutRegistration(registrarChatId, event, registr
     }
 
     try {
-        await bot.sendMessage(recipientChatIdStr, `${prefix}\n\n${details}`, { parse_mode: 'HTML' });
+        await bot.sendMessage(recipientChatIdStr, message);
         registrationNotificationDeduper.markSent(notification);
     } catch (error) {
         logger.warn('Failed to notify registrant about registration', error && error.message ? error.message : error);
@@ -2384,6 +2489,7 @@ async function notifyUsersAboutEditedEvents(editedEvents) {
 
     const notificationsByChatId = new Map();
     const recipientCache = new Map();
+    const noteIndex = await buildScheduleEventNoteIndex(true);
     const pushNotification = (chatId, change) => {
         const normalizedChatId = String(chatId || '').trim();
         if (!normalizedChatId || !change) return;
@@ -2397,6 +2503,10 @@ async function notifyUsersAboutEditedEvents(editedEvents) {
         for (const registration of userEventRegistrations[chatId] || []) {
             const change = registration && changesByCurrentId.get(registration.eventId);
             if (change) {
+                const status = await getVerifiedReminderStatus(chatId, registration, change.current, noteIndex);
+                if (status !== 'confirmed') {
+                    continue;
+                }
                 const recipientChatId = await resolveReminderRecipientChatId(chatId, registration, recipientCache);
                 pushNotification(recipientChatId, change);
             }
@@ -2407,6 +2517,10 @@ async function notifyUsersAboutEditedEvents(editedEvents) {
         for (const registration of friendEventRegistrations[chatId] || []) {
             const change = registration && changesByCurrentId.get(registration.eventId);
             if (change) {
+                const status = await getVerifiedReminderStatus(chatId, registration, change.current, noteIndex);
+                if (status !== 'confirmed') {
+                    continue;
+                }
                 const recipientChatId = await resolveReminderRecipientChatId(chatId, registration, recipientCache);
                 pushNotification(recipientChatId, change);
             }
@@ -2469,6 +2583,7 @@ async function notifyUsersAboutCancelledEvents(cancelledEvents) {
     const cancelledEventsById = new Map(upcomingCancelledEvents.map((event) => [event.id, event]));
     const notificationsByChatId = new Map();
     const recipientCache = new Map();
+    const noteIndex = await buildScheduleEventNoteIndex(true);
 
     const queueNotification = (chatId, eventId) => {
         const cancelledEvent = cancelledEventsById.get(eventId);
@@ -2492,6 +2607,11 @@ async function notifyUsersAboutCancelledEvents(cancelledEvents) {
         const registrations = Array.isArray(userEventRegistrations[chatId]) ? userEventRegistrations[chatId] : [];
         for (const registration of registrations) {
             if (registration && cancelledEventsById.has(registration.eventId)) {
+                const cancelledEvent = cancelledEventsById.get(registration.eventId);
+                const status = await getVerifiedReminderStatus(chatId, registration, cancelledEvent, noteIndex);
+                if (status !== 'confirmed') {
+                    continue;
+                }
                 const recipientChatId = await resolveReminderRecipientChatId(chatId, registration, recipientCache);
                 queueNotification(recipientChatId, registration.eventId);
             }
@@ -2502,6 +2622,11 @@ async function notifyUsersAboutCancelledEvents(cancelledEvents) {
         const registrations = Array.isArray(friendEventRegistrations[chatId]) ? friendEventRegistrations[chatId] : [];
         for (const registration of registrations) {
             if (registration && cancelledEventsById.has(registration.eventId)) {
+                const cancelledEvent = cancelledEventsById.get(registration.eventId);
+                const status = await getVerifiedReminderStatus(chatId, registration, cancelledEvent, noteIndex);
+                if (status !== 'confirmed') {
+                    continue;
+                }
                 const recipientChatId = await resolveReminderRecipientChatId(chatId, registration, recipientCache);
                 queueNotification(recipientChatId, registration.eventId);
             }
@@ -2544,6 +2669,7 @@ async function checkAndSendReminders() {
     const now = new Date();
     const allEvents = getAllEvents();
     const eventsById = new Map(allEvents.map((event) => [event.id, event]));
+    const noteIndex = await buildScheduleEventNoteIndex(true);
     const recipientCache = new Map();
     let hasReminderChanges = false;
     
@@ -2560,6 +2686,11 @@ async function checkAndSendReminders() {
 
             const resolvedEvent = resolveCurrentEventForReminderRegistration(reg, eventsById, allEvents);
             if (!resolvedEvent || !resolvedEvent.date || resolvedEvent.date <= now) {
+                continue;
+            }
+
+            const registrationStatus = await getVerifiedReminderStatus(chatId, reg, resolvedEvent, noteIndex);
+            if (registrationStatus !== 'confirmed') {
                 continue;
             }
 
@@ -2751,7 +2882,7 @@ function resolveFeedbackUserPhone(chatId, msgFrom = null) {
 
 async function sendDailyFeedbackPrompt(chatId, dateKey) {
     await bot.sendMessage(chatId,
-        'Дякуємо, що сьогодні були з нами 💛\nНам дуже важлива ваша думка. Бажаєте залишити відгук про сьогоднішні заходи?', {
+        'Дякуємо, що відвідали сьогодні простір "Вільна"!', {
         reply_markup: {
             keyboard: [
                 [{ text: FEEDBACK_BUTTON_YES }],
@@ -2787,9 +2918,92 @@ async function runDailyFeedbackCheck() {
     }
 
     const dateKey = formatDateKeyInAppTimeZone(now);
-    backfillFeedbackCandidatesForDate(dateKey);
-    const todayCandidates = dailyFeedbackCandidatesByDate[dateKey] || {};
-    const chatIds = Object.keys(todayCandidates);
+    if (!dateKey || !sheetsClient || !SPREADSHEET_ID) {
+        return;
+    }
+
+    const noteIndex = await buildScheduleEventNoteIndex(true);
+    const verifiedCandidatesByChat = {};
+    const candidateChatIds = new Set();
+
+    for (const chatId of Object.keys(users || {})) {
+        candidateChatIds.add(String(chatId || '').trim());
+    }
+    for (const chatId of Object.keys(knownUsers || {})) {
+        candidateChatIds.add(String(chatId || '').trim());
+    }
+    for (const chatId of Object.keys(userEventRegistrations || {})) {
+        candidateChatIds.add(String(chatId || '').trim());
+    }
+    for (const chatId of Object.keys(dailyFeedbackCandidatesByDate[dateKey] || {})) {
+        candidateChatIds.add(String(chatId || '').trim());
+    }
+    for (const statusKey of Object.keys(dailyAttendanceStatusByDate[dateKey] || {})) {
+        const chatIdFromStatus = String(statusKey || '').split(':')[0].trim();
+        if (chatIdFromStatus) {
+            candidateChatIds.add(chatIdFromStatus);
+        }
+    }
+    candidateChatIds.delete('');
+
+    for (const event of getAllEvents()) {
+        if (!event || !(event.date instanceof Date) || Number.isNaN(event.date.getTime())) {
+            continue;
+        }
+
+        const eventDateKey = formatDateKeyInAppTimeZone(event.date);
+        if (eventDateKey !== dateKey) {
+            continue;
+        }
+
+        const eventKey = getEventIdentityKey(event);
+        if (!eventKey) {
+            continue;
+        }
+        const noteText = noteIndex.get(eventKey);
+        if (!noteText) {
+            continue;
+        }
+
+        const confirmedRegistrants = parseRegistrantsFromNote(noteText);
+        for (const registrant of confirmedRegistrants) {
+            const registrantUserId = normalizeRegistrantUserId(registrant && registrant.userId);
+            if (registrantUserId) {
+                candidateChatIds.add(registrantUserId);
+            }
+        }
+
+        for (const chatId of candidateChatIds) {
+            const user = users[chatId] || knownUsers[chatId] || {};
+            const profile = await resolveRegistrantProfile(chatId, user, user.name, user.phone);
+            const candidateName = normalizeRegistrantName(profile.name);
+            const candidatePhone = normalizeRegistrantPhone(profile.phone);
+            const candidateUserId = normalizeRegistrantUserId(profile.userId || chatId);
+            if (!candidateName && !candidatePhone && !candidateUserId) {
+                continue;
+            }
+
+            const confirmed = confirmedRegistrants.some((registrant) =>
+                isExactRegistrantMatch(registrant, candidateName, candidatePhone, candidateUserId)
+            );
+            if (!confirmed) {
+                continue;
+            }
+            if (getAttendanceStatus(chatId, event.date, event.id) !== 'attended') {
+                continue;
+            }
+
+            if (!verifiedCandidatesByChat[chatId]) {
+                verifiedCandidatesByChat[chatId] = [];
+            }
+            if (!verifiedCandidatesByChat[chatId].includes(event.name)) {
+                verifiedCandidatesByChat[chatId].push(event.name);
+            }
+        }
+    }
+
+    dailyFeedbackCandidatesByDate[dateKey] = verifiedCandidatesByChat;
+    const chatIds = Object.keys(verifiedCandidatesByChat);
     if (chatIds.length === 0) {
         return;
     }
@@ -4287,6 +4501,7 @@ function parseReserveRegistrantsFromNote(noteText) {
         const name = String(parts[0] || '').trim();
         const phone = String(parts[1] || '').trim();
         const userId = String(parts[2] || '').trim();
+        const birth = String(parts[3] || '').trim();
 
         if (!name && !phone && !userId) {
             continue;
@@ -4297,10 +4512,64 @@ function parseReserveRegistrantsFromNote(noteText) {
             continue;
         }
         seen.add(key);
-        reservists.push({ name, phone, userId });
+        reservists.push({ name, phone, userId, birth });
     }
 
     return reservists;
+}
+
+async function getVerifiedReminderStatus(chatId, registration, event, noteIndex) {
+    if (!chatId || !registration || !event || !event.id) {
+        return 'none';
+    }
+
+    const eventKey = getEventIdentityKey(event);
+    if (!eventKey) {
+        return 'none';
+    }
+
+    const noteText = noteIndex && noteIndex.get(eventKey);
+    if (!noteText) {
+        return 'none';
+    }
+
+    const user = users[chatId] || knownUsers[chatId] || {};
+    const profile = await resolveRegistrantProfile(
+        chatId,
+        user,
+        registration.registrantName || user.name,
+        registration.registrantPhone || user.phone
+    );
+
+    const candidates = [
+        {
+            name: normalizeRegistrantName(registration.registrantName || profile.name),
+            phone: normalizeRegistrantPhone(registration.registrantPhone || profile.phone),
+            userId: normalizeRegistrantUserId(profile.userId || chatId)
+        },
+        {
+            name: normalizeRegistrantName(profile.name),
+            phone: normalizeRegistrantPhone(profile.phone),
+            userId: normalizeRegistrantUserId(profile.userId || chatId)
+        }
+    ];
+
+    const matchesRegistrant = (entry) => candidates.some((candidate) =>
+        isExactRegistrantMatch(
+            entry,
+            candidate.name,
+            candidate.phone,
+            candidate.userId
+        )
+    );
+
+    const confirmed = parseRegistrantsFromNote(noteText).some(matchesRegistrant);
+    if (confirmed) {
+        return 'confirmed';
+    }
+
+    const reserve = parseReserveRegistrantsFromNote(noteText).some(matchesRegistrant);
+    return reserve ? 'reserve' : 'none';
 }
 
 function parseReserveRegistrantsFromRegistrationNote(noteText) {
@@ -4394,7 +4663,8 @@ function buildReserveNoteFromList(reserveCount, reservists, eventId = '') {
         const name = String(item.name || '').trim() || 'Без імені';
         const phone = String(item.phone || '').trim();
         const userId = String(item.userId || '').trim();
-        const identityTail = [phone, userId].filter(Boolean).join(' | ');
+        const birth = String(item.birth || '').trim();
+        const identityTail = [phone, userId, birth].filter(Boolean).join(' | ');
         return `${index + 1}. ${name}${identityTail ? ` | ${identityTail}` : ''}`;
     });
 
@@ -4492,7 +4762,8 @@ async function updateScheduleReserveNote({ scheduleSheet, rowIndex, reserveCount
             reservists.push({
                 name: candidateName,
                 phone: candidatePhone,
-                userId: candidateUserId
+                userId: candidateUserId,
+                birth: String(addRegistrant.birth || '').trim()
             });
         }
     }
@@ -4581,7 +4852,8 @@ async function addRegistrantToReserveUnlocked(event, registrantProfile) {
             addRegistrant: {
                 name: registrantProfile.name,
                 phone: registrantProfile.phone,
-                userId: registrantProfile.userId || registrantProfile.chatId
+                userId: registrantProfile.userId || registrantProfile.chatId,
+                birth: registrantProfile.birth
             },
             eventId: event.id
         });
@@ -4707,7 +4979,7 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {
 
         try {
             await bot.sendMessage(promotedChatId,
-                `✅ Для вас звільнилося місце, ви успішно зареєстровані на захід "${event.name}".`, {
+                'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!', {
                 reply_markup: {
                     keyboard: getMainMenuKeyboard(promotedChatId),
                     resize_keyboard: true
@@ -5203,20 +5475,22 @@ function buildRegistrationResultsMessage(successEvents, reserveEvents, failedEve
     let message = '';
 
     if (successEvents.length > 0) {
-        message += `✅ <b>${successTitle}:</b>\n\n`;
-        successEvents.forEach((event) => {
-            message += `${formatSelectedEventLine(event)}\n`;
-        });
+        message += 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!';
+        if (successEvents.length > 1) {
+            message += `\n\n${successEvents.map((event) => formatSelectedEventLine(event)).join('\n')}`;
+        } else if (successEvents.length === 1) {
+            message += `\n\n${formatSelectedEventLine(successEvents[0])}`;
+        }
     }
 
     if (reserveEvents.length > 0) {
         if (message) {
             message += '\n';
         }
-        message += '🕓 <b>Додано в резерв:</b>\n\n';
-        reserveEvents.forEach((event) => {
-            message += `${formatSelectedEventLine(event)}\n`;
-        });
+        message += 'Дякуємо за інтерес до заходів простору "Вільна"!\n\nПоки що немає вільних місць для основної реєстрації. Вас додано до резервного списку.\n\nЯкщо з\'явиться можливість участі, ми повідомимо вас додатково';
+        if (reserveEvents.length > 0) {
+            message += `\n\n${reserveEvents.map((event) => formatSelectedEventLine(event)).join('\n')}`;
+        }
     }
 
     if (failedEvents.length > 0) {
@@ -6137,7 +6411,8 @@ async function resolveRegistrantProfile(chatId, user, providedName, providedPhon
     const resolved = {
         userId: String(chatId || ''),
         name: String(providedName || '').trim(),
-        phone: String(providedPhone || '').trim()
+        phone: String(providedPhone || '').trim(),
+        birth: String((user && user.birth) || '').trim()
     };
 
     if (!resolved.name) {
@@ -6155,14 +6430,25 @@ async function resolveRegistrantProfile(chatId, user, providedName, providedPhon
         if (!resolved.phone) {
             resolved.phone = String(knownProfile.phone || '').trim();
         }
+        if (!resolved.birth) {
+            resolved.birth = String(knownProfile.birth || '').trim();
+        }
     }
 
     return resolved;
 }
 
-function isExactRegistrantMatch(item, candidateNameKey, candidatePhoneKey) {
+function isExactRegistrantMatch(item, candidateNameKey, candidatePhoneKey, candidateUserId) {
     const nameKey = normalizeRegistrantName(item.name);
     const phoneKey = normalizeRegistrantPhone(item.phone);
+    const userIdKey = normalizeRegistrantUserId(item.userId);
+    const normalizedCandidateUserId = normalizeRegistrantUserId(candidateUserId);
+
+    if (normalizedCandidateUserId && userIdKey) {
+        if (normalizedCandidateUserId === userIdKey) {
+            return true;
+        }
+    }
 
     if (candidateNameKey && candidatePhoneKey) {
         return nameKey === candidateNameKey && phoneKey === candidatePhoneKey;
@@ -6645,20 +6931,26 @@ async function registerForSelectedEventUnlocked(chatId, user, providedName, prov
             ? String(options.reminderOwnerChatId || '').trim()
             : String(options.reminderOwnerChatId || chatId || '').trim();
 
-    const seatsLeft = await getSeatsLeft(eventId);
-    if (!friendRecord && seatsLeft <= 0) {
-        // Місткість вичерпана саме на момент реєстрації (могло змінитись під час заповнення анкети) —
-        // завжди переводимо в резерв, а не лише коли reserveMode був заздалегідь виставлений.
-        return await registerForSelectedEventReserveUnlocked(chatId, user, providedName, providedPhone, options);
-    }
-
     if (friendRecord && !isValidFriendRegistrationRecord(friendRecord)) {
         return { status: 'invalid-registrant' };
     }
 
     const registrantProfile = friendRecord
-        ? { userId: friendRecord.friendChatId, name: friendRecord.friendName, phone: friendRecord.friendPhone }
+        ? {
+            userId: friendRecord.friendChatId,
+            name: friendRecord.friendName,
+            phone: friendRecord.friendPhone,
+            birth: String(options.friendProfile && options.friendProfile.birth || '').trim()
+        }
         : await resolveRegistrantProfile(chatId, user, providedName || '', providedPhone || '');
+    if (!isBirthYearEligibleForMainList(registrantProfile.birth)) {
+        return await registerForSelectedEventReserveUnlocked(chatId, user, providedName, providedPhone, options);
+    }
+
+    const seatsLeft = await getSeatsLeft(eventId);
+    if (seatsLeft <= 0) {
+        return await registerForSelectedEventReserveUnlocked(chatId, user, providedName, providedPhone, options);
+    }
     const friendRegistrationKey = buildFriendRegistrationKey(eventId, registrantProfile.name, registrantProfile.phone);
 
     const evObj = events.find(e => e.id === eventId);
@@ -6842,7 +7134,12 @@ async function registerForSelectedEventReserveUnlocked(chatId, user, providedNam
         return { status: 'invalid-registrant' };
     }
     const registrantProfile = friendRecord
-        ? { userId: friendRecord.friendChatId, name: friendRecord.friendName, phone: friendRecord.friendPhone }
+        ? {
+            userId: friendRecord.friendChatId,
+            name: friendRecord.friendName,
+            phone: friendRecord.friendPhone,
+            birth: String(options.friendProfile && options.friendProfile.birth || '').trim()
+        }
         : await resolveRegistrantProfile(chatId, user, providedName || '', providedPhone || '');
     if (!friendRecord) {
         registrantProfile.userId = reminderOwnerChatId || String(chatId || '');
@@ -7030,6 +7327,7 @@ async function unregisterFromEventUnlocked(chatId, eventId) {
             || (targetNameKey && entryNameKey && targetNameKey === entryNameKey));
     });
     removeFeedbackCandidate(chatId, registration.eventDate, registration.eventName);
+    setAttendanceStatus(chatId, registration.eventDate, eventId, 'not-attended');
     if (userEventRegistrations[chatId].length === 0) delete userEventRegistrations[chatId];
     saveReminderStateToDisk();
 
@@ -8826,6 +9124,35 @@ bot.on('message', async (msg) => {
     if (isBeneficiarySummaryTrigger) {
         deleteExpiredBeneficiarySummaryStorage(new Date());
         await sendBeneficiarySummary(bot, chatId, new Date());
+        return;
+    }
+
+    if (commandText && /^\/(mark_attended|unmark_attended|mark_not_attended)(?:@\w+)?(?:\s|$)/i.test(commandText)) {
+        if (msg.chat.type !== 'private' || !isAdminChatId(chatId)) {
+            await bot.sendMessage(chatId, 'Ця дія доступна лише адміністратору.');
+            return;
+        }
+
+        const parts = commandText.trim().split(/\s+/);
+        const commandName = String(parts.shift() || '').split('@')[0].toLowerCase();
+        const targetChatId = parsePositiveChatId(parts[0]);
+        const eventId = String(parts[1] || '').trim();
+        const event = getAllEvents().find((item) => String(item && item.id || '').trim() === eventId);
+        if (!targetChatId || !event) {
+            await bot.sendMessage(chatId,
+                'Формат: /mark_attended CHAT_ID EVENT_ID\nДля скасування відмітки: /unmark_attended CHAT_ID EVENT_ID');
+            return;
+        }
+
+        const status = commandName === '/mark_attended' ? 'attended' : 'not-attended';
+        setAttendanceStatus(targetChatId, event.date, event.id, status);
+        saveReminderStateToDisk();
+        await bot.sendMessage(chatId, status === 'attended'
+            ? `✅ Відмічено відвідування: user ${targetChatId}, захід ${event.name}`
+            : `✅ Знято відмітку відвідування: user ${targetChatId}, захід ${event.name}`);
+        if (status === 'attended') {
+            await checkAndSendDailyFeedbackRequests();
+        }
         return;
     }
 

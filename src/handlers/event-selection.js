@@ -8,6 +8,7 @@ const { appendEventReservation, incrementSheetRegistration, isRegistrantAlreadyI
 const { formatEventDate, formatShortDate, formatTime } = require('../utils/date');
 const { pluralizeEvents } = require('../utils/text');
 const { getUserFacingSheetsMessage } = require('../utils/sheets-errors');
+const { isBirthYearEligibleForMainList } = require('../utils/birth-registration-rule');
 
 // Перевіряємо чи натиснута кнопка з заходом (general context, not step 7)
 function handleEventClick(bot, chatId, text, user) {
@@ -46,7 +47,8 @@ function resolveRegistrantProfile(chatId, user, providedName, providedPhone) {
     const resolved = {
         userId: String(chatId || ''),
         name: String(providedName || '').trim(),
-        phone: String(providedPhone || '').trim()
+        phone: String(providedPhone || '').trim(),
+        birth: String((user && user.birth) || '').trim()
     };
 
     if (!resolved.name) {
@@ -81,6 +83,21 @@ async function registerForSelectedEvent(chatId, user, providedName, providedPhon
         }
     }
 
+    if (!isBirthYearEligibleForMainList(registrantProfile.birth)) {
+        if (!evObj) {
+            return { status: 'no-seats' };
+        }
+        const reserveResult = await appendEventReservation(evObj, {
+            userId: registrantProfile.userId,
+            name: registrantProfile.name,
+            phone: registrantProfile.phone,
+            birth: registrantProfile.birth
+        });
+        return reserveResult && reserveResult.status === 'ok'
+            ? { status: 'reserve-added' }
+            : { status: 'no-seats' };
+    }
+
     if (seatsLeft <= 0) {
         if (!evObj) {
             return { status: 'no-seats' };
@@ -89,7 +106,8 @@ async function registerForSelectedEvent(chatId, user, providedName, providedPhon
         const reserveResult = await appendEventReservation(evObj, {
             userId: registrantProfile.userId,
             name: registrantProfile.name,
-            phone: registrantProfile.phone
+            phone: registrantProfile.phone,
+            birth: registrantProfile.birth
         });
 
         if (reserveResult && reserveResult.status === 'ok') {
@@ -137,6 +155,7 @@ async function handleRegister(bot, chatId, user) {
     if (userFound) {
         user.name = userFound.name;
         user.phone = userFound.phone;
+        user.birth = userFound.birth;
     }
 
     // ВАЖЛИВО: Якщо користувач НЕ зареєстрований, просимо його зареєструватись ОДИН РАЗ

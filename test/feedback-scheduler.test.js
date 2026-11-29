@@ -39,6 +39,40 @@ test('feedback check is guarded against overlap, saved per send, Kyiv timezone d
     assert.ok(fn.indexOf('saveReminderStateToDisk()') < fn.indexOf('catch (error)'));
 });
 
+test('daily feedback is verified against today confirmed sheet registrations only', () => {
+    const fn = source.slice(source.indexOf('async function runDailyFeedbackCheck'), source.indexOf('// Фільтрує заходи за номером дня'));
+    assert.match(fn, /buildScheduleEventNoteIndex\(true\)/);
+    assert.match(fn, /parseRegistrantsFromNote\(noteText\)/);
+    assert.doesNotMatch(fn, /backfillFeedbackCandidatesForDate\(dateKey\)/);
+    assert.match(fn, /eventDateKey !== dateKey/);
+    assert.match(source, /Дякуємо, що відвідали сьогодні простір "Вільна"!/);
+});
+
+test('personal reminders are checked against confirmed or reserve sheet status', () => {
+    assert.match(source, /async function getVerifiedReminderStatus/);
+    assert.match(source, /registrationStatus !== 'confirmed'/);
+    assert.match(source, /Ваші майбутні підтверджені заходи/);
+    assert.match(source, /Ви перебуваєте в резерві, а не в підтверджених учасниках/);
+    assert.match(source, /status === 'reserve'/);
+});
+
+test('all event registrations enforce the birth-year main/reserve rule', () => {
+    assert.match(source, /isBirthYearEligibleForMainList\(registrantProfile\.birth\)/);
+    assert.match(source, /Дякуємо за інтерес до заходів простору "Вільна"!/);
+    assert.match(source, /Ви успішно зареєстровані на захід простору "Вільна"!/);
+    assert.match(fs.readFileSync(path.join(__dirname, '..', 'src/sheets/schedule.js'), 'utf8'), /birthYear >= 1977/);
+    assert.match(fs.readFileSync(path.join(__dirname, '..', 'src/sheets/init.js'), 'utf8'), /reconcileBirthYearRegistrationLists/);
+    const alternateSelectionHandler = fs.readFileSync(path.join(__dirname, '..', 'src/handlers/event-selection.js'), 'utf8');
+    assert.match(alternateSelectionHandler, /isBirthYearEligibleForMainList\(registrantProfile\.birth\)/);
+});
+
+test('attendance thank-you requires an explicit attended status', () => {
+    assert.match(source, /dailyAttendanceStatusByDate/);
+    assert.match(source, /getAttendanceStatus\(chatId, event\.date, event\.id\) !== 'attended'/);
+    assert.match(source, /\/mark_attended/);
+    assert.doesNotMatch(source.slice(source.indexOf('async function runDailyFeedbackCheck'), source.indexOf('// Фільтрує заходи за номером дня')), /chatIds\.length \=== 0[\s\S]*backfill/);
+});
+
 test('/health triggers idempotent feedback catch-up', () => {
     const h = source.slice(source.indexOf("app.get('/health'"));
     assert.ok(h.slice(0, 400).includes('triggerDailyFeedbackCatchUp()'));

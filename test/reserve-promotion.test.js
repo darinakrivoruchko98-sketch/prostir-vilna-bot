@@ -11,7 +11,7 @@ function createReserveNote(reservists) {
   return [
     `Резерв: ${reservists.length}`,
     '',
-    ...reservists.map((person, index) => `${index + 1}. ${person.name} | ${person.phone} | ${person.userId}`),
+    ...reservists.map((person, index) => `${index + 1}. ${person.name} | ${person.phone} | ${person.userId}${person.birth ? ` | ${person.birth}` : ''}`),
     '',
     `EVENT_ID:${fixtureEvent.id}`
   ].join('\n');
@@ -122,14 +122,15 @@ async function withScheduleSheet({ remaining, registrations, registered, reservi
 }
 
 function makeRegistered(name, phone, userId) {
-  return { name, phone, userId };
+  return { name, phone, userId, birth: '01.01.1985' };
 }
 
 function makeReserveQueue(count) {
   return Array.from({ length: count }, (_, index) => ({
     name: `Reserve ${index + 1}`,
     phone: `3800000000${String(index + 1).padStart(2, '0')}`,
-    userId: String(100 + index)
+    userId: String(100 + index),
+    birth: '01.01.1985'
   }));
 }
 
@@ -321,6 +322,34 @@ test('regression: column D 0 -> 3 with one reservist promotes one and keeps two 
     assert.equal(values.remaining, 2);
     assert.equal(values.registrations, 11);
     assert.equal(values.reserveCount, 0);
+  });
+});
+
+test('birth-year rule allows 1977 reservist automatic promotion', async () => {
+  const reservists = [{ name: 'Reserve 1977', phone: '380000000077', userId: '177', birth: '01.01.1977' }];
+
+  await withScheduleSheet({ remaining: 1, registrations: 10, registered: makeRegisteredList(10), reservists }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteReserveRegistrantsIfNeeded(event, 0);
+
+    assert.equal(result.promoted, 1);
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 11);
+    assert.equal(values.reserveCount, 0);
+    assert.match(notes.registered, /Reserve 1977/);
+  });
+});
+
+test('birth-year rule prevents 1970 reservist from automatic promotion', async () => {
+  const reservists = [{ name: 'Reserve 1970', phone: '380000000070', userId: '170', birth: '01.01.1970' }];
+
+  await withScheduleSheet({ remaining: 1, registrations: 10, registered: makeRegisteredList(10), reservists }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteReserveRegistrantsIfNeeded(event, 0);
+
+    assert.equal(result.promoted, 0);
+    assert.equal(values.remaining, 1);
+    assert.equal(values.registrations, 10);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.reserve, /Reserve 1970/);
   });
 });
 

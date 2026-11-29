@@ -4,6 +4,7 @@ const { parseEventFromRow } = require('../events/parser');
 const { normalizeTitle } = require('../utils/text');
 const logger = require('../utils/logging');
 const { invalidateCache } = require('./cache');
+const { parseBirthYear, isBirthYearEligibleForMainList } = require('../utils/birth-registration-rule');
 
 // Simple retry/backoff helper for Sheets calls
 function sleep(ms) { return new Promise((res) => setTimeout(res, ms)); }
@@ -185,6 +186,37 @@ function normalizeRegistrantName(value) {
 
 function normalizeRegistrantPhone(value) {
     return String(value || '').replace(/\D+/g, '');
+}
+
+function getCandidateBirthYear(candidate) {
+    const candidateUserId = String(candidate && candidate.userId || '').trim();
+    const candidatePhone = normalizeRegistrantPhone(candidate && candidate.phone);
+    const candidateName = normalizeRegistrantName(candidate && candidate.name);
+    const directBirthYear = parseBirthYear(candidate && candidate.birth);
+    if (directBirthYear !== null) {
+        return directBirthYear;
+    }
+
+    const profiles = [
+        candidateUserId ? state.knownUsers[candidateUserId] : null,
+        candidateUserId ? state.users[candidateUserId] : null,
+        ...Object.values(state.knownUsers || {}).filter((profile) => {
+            if (!profile) return false;
+            const phone = normalizeRegistrantPhone(profile.phone);
+            const name = normalizeRegistrantName(profile.name);
+            return (candidatePhone && phone === candidatePhone)
+                || (candidateName && name === candidateName);
+        })
+    ].filter(Boolean);
+
+    for (const profile of profiles) {
+        const birthYear = parseBirthYear(profile.birth);
+        if (birthYear !== null) {
+            return birthYear;
+        }
+    }
+
+    return null;
 }
 
 function normalizeRegistrantUserId(value) {
@@ -457,13 +489,14 @@ function parseReserveRegistrantsFromNote(noteText) {
         const name = String(parts[0] || '').trim();
         const phone = String(parts[1] || '').trim();
         const userId = String(parts[2] || '').trim();
+        const birth = String(parts[3] || '').trim();
 
         if (!name && !phone && !userId) continue;
 
         const key = `${normalizeRegistrantName(name)}|${normalizeRegistrantPhone(phone)}|${normalizeRegistrantUserId(userId)}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        reservists.push({ name, phone, userId });
+        reservists.push({ name, phone, userId, birth });
     }
 
     return reservists;
@@ -488,7 +521,8 @@ function buildReserveNoteFromList(reserveCount, reservists, eventId = '') {
         const name = String(item.name || '').trim() || 'Без імені';
         const phone = String(item.phone || '').trim();
         const userId = String(item.userId || '').trim();
-        const identityTail = [phone, userId].filter(Boolean).join(' | ');
+        const birth = String(item.birth || '').trim();
+        const identityTail = [phone, userId, birth].filter(Boolean).join(' | ');
         return `${index + 1}. ${name}${identityTail ? ` | ${identityTail}` : ''}`;
     });
 
@@ -579,7 +613,8 @@ async function updateScheduleReserveNote({ scheduleSheet, rowIndex, reserveCount
             reservists.push({
                 name: candidateName,
                 phone: candidatePhone,
-                userId: candidateUserId
+                userId: candidateUserId,
+                birth: String(addRegistrant.birth || '').trim()
             });
         }
     }
@@ -796,7 +831,8 @@ async function appendEventReservation(event, fallbackRegistrant) {
     const profile = {
         userId: String((fallbackRegistrant && fallbackRegistrant.userId) || '').trim(),
         name: String((fallbackRegistrant && fallbackRegistrant.name) || '').trim(),
-        phone: String((fallbackRegistrant && fallbackRegistrant.phone) || '').trim()
+        phone: String((fallbackRegistrant && fallbackRegistrant.phone) || '').trim(),
+        birth: String((fallbackRegistrant && fallbackRegistrant.birth) || '').trim()
     };
 
     const profileName = normalizeRegistrantName(profile.name);
@@ -846,6 +882,136 @@ async function appendEventReservation(event, fallbackRegistrant) {
     }
 
     return { status: 'ok' };
+}
+
+async function reconcileBirthYearRegistrationLists(event) {
+    if (!event || !state.sheetsClient || !config.SPREADSHEET_ID) {
+        return { movedToReserve: 0 };
+    }
+    if (!(event.date instanceof Date) || event.date <= new Date()) {
+        return { movedToReserve: 0 };
+    }
+
+    const match = await findScheduleRowForEvent(event);
+    if (!match) {
+        return { movedToReserve: 0 };
+    }
+
+    const valuesResponse = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
+        spreadsheetId: config.SPREADSHEET_ID,
+        range: `${match.scheduleSheet}!D${match.rowIndex + 1}:F${match.rowIndex + 1}`
+    }));
+    const values = (valuesResponse.data && valuesResponse.data.values && valuesResponse.data.values[0]) || [];
+    const remainingSeats = Math.max(0, parseInt(values[0] || '0', 10) || 0);
+    const registrations = Math.max(0, parseInt(values[1] || '0', 10) || 0);
+
+    const registeredNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'E');
+    const registeredSection = parseScheduleNoteSections(registeredNote);
+    const reserveRegistrants = await getEffectiveReserveRegistrants(match.scheduleSheet, match.rowIndex);
+    const seen = new Set();
+    const mainUnique = [];
+    const reserveUnique = reserveRegistrants.slice();
+    const moved = [];
+
+    for (const candidate of registeredSection.registered) {
+        const userId = normalizeRegistrantUserId(candidate.userId);
+        const phone = normalizeRegistrantPhone(candidate.phone);
+        const name = normalizeRegistrantName(candidate.name);
+        const key = userId ? `id:${userId}` : (phone ? `phone:${phone}` : `name:${name}`);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+
+        const birthYear = getCandidateBirthYear(candidate);
+        if (birthYear !== null && birthYear <= 1976) {
+            moved.push(candidate);
+            if (!reserveUnique.some((item) => {
+                const itemUserId = normalizeRegistrantUserId(item.userId);
+                const itemPhone = normalizeRegistrantPhone(item.phone);
+                const itemName = normalizeRegistrantName(item.name);
+                return (userId && itemUserId === userId)
+                    || (phone && itemPhone === phone)
+                    || (name && itemName === name);
+            })) {
+                reserveUnique.push(candidate);
+            }
+        } else {
+            mainUnique.push(candidate);
+        }
+    }
+
+    if (moved.length === 0) {
+        return { movedToReserve: 0 };
+    }
+
+    const nextRemaining = remainingSeats + moved.length;
+    const nextRegistrations = Math.max(0, registrations - moved.length);
+    const nextRegisteredNote = buildScheduleNoteText({
+        registered: mainUnique,
+        reserve: reserveUnique,
+        registrationsCount: nextRegistrations,
+        eventId: event.id
+    });
+    const nextReserveNote = buildReserveNoteFromList(reserveUnique.length, reserveUnique, event.id);
+    const sheetId = await getSheetIdByTitle(config.SPREADSHEET_ID, match.scheduleSheet);
+    if (sheetId === null || sheetId === undefined) {
+        return { movedToReserve: 0 };
+    }
+
+    await retryRequest(() => state.sheetsClient.spreadsheets.batchUpdate({
+        spreadsheetId: config.SPREADSHEET_ID,
+        requestBody: {
+            requests: [
+                {
+                    updateCells: {
+                        range: {
+                            sheetId,
+                            startRowIndex: match.rowIndex,
+                            endRowIndex: match.rowIndex + 1,
+                            startColumnIndex: 3,
+                            endColumnIndex: 6
+                        },
+                        rows: [{ values: [
+                            { userEnteredValue: { numberValue: nextRemaining } },
+                            { userEnteredValue: { numberValue: nextRegistrations } },
+                            { userEnteredValue: { numberValue: reserveUnique.length } }
+                        ] }],
+                        fields: 'userEnteredValue'
+                    }
+                },
+                {
+                    repeatCell: {
+                        range: {
+                            sheetId,
+                            startRowIndex: match.rowIndex,
+                            endRowIndex: match.rowIndex + 1,
+                            startColumnIndex: 4,
+                            endColumnIndex: 5
+                        },
+                        cell: { note: nextRegisteredNote },
+                        fields: 'note'
+                    }
+                },
+                {
+                    repeatCell: {
+                        range: {
+                            sheetId,
+                            startRowIndex: match.rowIndex,
+                            endRowIndex: match.rowIndex + 1,
+                            startColumnIndex: 5,
+                            endColumnIndex: 6
+                        },
+                        cell: { note: nextReserveNote },
+                        fields: 'note'
+                    }
+                }
+            ]
+        }
+    }));
+
+    event.registrations = nextRegistrations;
+    event.reserveCount = reserveUnique.length;
+    invalidateCache('schedule');
+    return { movedToReserve: moved.length };
 }
 
 async function promoteReserveRegistrantsIfNeeded(event) {
@@ -1254,7 +1420,13 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event, option
             && candidateName === normalizeRegistrantName(registered.name)
             && candidatePhone === normalizeRegistrantPhone(registered.phone));
     });
-    const promotedIndex = reservists.findIndex((candidate) => !isAlreadyRegistered(candidate));
+    const promotedIndex = reservists.findIndex((candidate) => {
+        if (isAlreadyRegistered(candidate)) {
+            return false;
+        }
+        const birthYear = getCandidateBirthYear(candidate);
+        return birthYear !== null && birthYear >= 1977;
+    });
     if (promotedIndex === -1) return false;
 
     const promoted = reservists[promotedIndex];
@@ -1345,7 +1517,7 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event, option
         const userId = String(promoted.userId || '').trim();
         if (userId) {
             try {
-                await state.bot.sendMessage(userId, `✅ Для вас звільнилося місце, ви успішно зареєстровані на захід «${event.name}».`);
+                await state.bot.sendMessage(userId, 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!');
             } catch (notifyError) {
                 logger.warn('Failed to notify promoted reserve user', userId, notifyError && notifyError.message ? notifyError.message : notifyError);
             }
@@ -1378,6 +1550,7 @@ module.exports = {
     parseScheduleNoteSections,
     promoteFirstReserveRegistrantToRegistration,
     promoteReserveRegistrantsIfNeeded,
+    reconcileBirthYearRegistrationLists,
     removeRegistrantFromReserve,
     undoLastSheetsAction: undoLastAction
 };
