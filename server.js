@@ -8004,6 +8004,7 @@ async function processParsedEvents(parsedEvents) {
         delete user.pendingFriendUnregKey;
         delete user.pendingFriendUnregEventName;
         delete user.pendingFriendRegistrantName;
+        delete user.unregEntries;
         delete user.eventButtonMap;
         delete user.pendingReserveEventId;
         delete user.pendingReserveEventName;
@@ -8232,18 +8233,20 @@ async function processParsedEvents(parsedEvents) {
             return leftTs - rightTs;
         });
 
+        const unregEntries = allEntries.map((reg) => ({
+            eventId: reg.eventId,
+            eventName: reg.eventName,
+            mode: reg.mode
+        }));
         const buttons = allEntries.map((reg, index) => {
             const eventDate = toSafeDate(reg.eventDate);
             const dateStr = eventDate ? eventDate.toLocaleDateString('uk-UA', {
                 day: '2-digit',
                 month: '2-digit'
             }) : '--.--';
-            const timeStr = eventDate ? eventDate.toLocaleTimeString('uk-UA', {
-                hour: '2-digit',
-                minute: '2-digit'
-            }) : '--:--';
-            const modeLabel = reg.mode === 'reserve' ? '🕓 резерв' : '✅ реєстрація';
-            const buttonText = `${index + 1}. ${reg.eventName} (${dateStr} ${timeStr}) — ${modeLabel}`;
+            const modeLabel = reg.mode === 'reserve' ? '🕓 резерв' : '✅ основний';
+            const eventLabel = Array.from(String(reg.eventName || '')).slice(0, 28).join('');
+            const buttonText = `${index + 1}. ${eventLabel}${eventLabel.length < String(reg.eventName || '').length ? '…' : ''} · ${dateStr} · ${modeLabel}`;
             unregButtonMap[buttonText] = {
                 eventId: reg.eventId,
                 eventName: reg.eventName,
@@ -8253,6 +8256,7 @@ async function processParsedEvents(parsedEvents) {
         });
 
         user.unregButtonMap = unregButtonMap;
+        user.unregEntries = unregEntries;
         user.context = 'unregister';
         buttons.push([{ text: NAVIGATION_BUTTONS.back }]);
 
@@ -12798,48 +12802,51 @@ bot.on('message', async (msg) => {
 
     // === ПЕРЕВІРЯЄМО КОНТЕКСТ ВІДПИСАННЯ ДО ПОШУКУ ЗАХОДУ ===
     // Обробка вибору заходу для відписання
-    if (user.context === 'unregister' && user.unregButtonMap && user.unregButtonMap[text]) {
-        const mapped = user.unregButtonMap[text];
-        const eventId = mapped && mapped.eventId;
-        const selectedMode = mapped && mapped.mode ? mapped.mode : 'registration';
-        
-        // Знаходимо інформацію про захід у відповідному списку
-        const sourceList = selectedMode === 'reserve'
-            ? (userEventReserveRegistrations[chatId] || [])
-            : (userEventRegistrations[chatId] || []);
-        const regIndex = sourceList.findIndex((r) => r.eventId === eventId);
-        if (!eventId || regIndex === -1) {
-            bot.sendMessage(chatId, "❌ Захід не знайдено.", {
+    if (user.context === 'unregister' && user.unregButtonMap) {
+        const selectedIndexMatch = String(text || '').trim().match(/^(\d+)\./);
+        const mapped = user.unregButtonMap[text]
+            || (selectedIndexMatch
+                ? (user.unregEntries || [])[Number(selectedIndexMatch[1]) - 1]
+                : null);
+        if (mapped) {
+            const eventId = mapped.eventId;
+            const selectedMode = mapped.mode || 'registration';
+            const sourceList = selectedMode === 'reserve'
+                ? (userEventReserveRegistrations[chatId] || [])
+                : (userEventRegistrations[chatId] || []);
+            const regIndex = sourceList.findIndex((r) => r.eventId === eventId);
+            if (!eventId || regIndex === -1) {
+                await bot.sendMessage(chatId, "❌ Захід не знайдено.", {
+                    reply_markup: {
+                        keyboard: [[{ text: MAIN_MENU_BUTTONS.reminders }], [{ text: NAVIGATION_BUTTONS.menu }]],
+                        resize_keyboard: true
+                    }
+                });
+                delete user.unregButtonMap;
+                delete user.unregEntries;
+                user.context = null;
+                return;
+            }
+
+            const eventName = String(mapped.eventName || sourceList[regIndex].eventName || '').trim();
+            user.pendingUnregEventId = eventId;
+            user.pendingUnregEventName = eventName;
+            user.pendingUnregMode = selectedMode;
+
+            const confirmMsg = `❓ <b>Ви впевнені, що хочете відписатись від цього заходу?</b>\n\n📌 <b>${eventName}</b>\n\nДані про вас залишаться в базі, але місце звільниться для інших учасників.`;
+
+            await bot.sendMessage(chatId, confirmMsg, {
+                parse_mode: 'HTML',
                 reply_markup: {
-                    keyboard: [[{ text: MAIN_MENU_BUTTONS.reminders }], [{ text: NAVIGATION_BUTTONS.menu }]],
+                    keyboard: [
+                        [{ text: "✅ Так, відписатись" }],
+                        [{ text: "❌ Скасувати" }]
+                    ],
                     resize_keyboard: true
                 }
             });
-            delete user.unregButtonMap;
-            user.context = null;
             return;
         }
-        
-        const eventName = String((mapped && mapped.eventName) || sourceList[regIndex].eventName || '').trim();
-        
-        // Підтвердження
-        user.pendingUnregEventId = eventId;
-        user.pendingUnregEventName = eventName;
-        user.pendingUnregMode = selectedMode;
-        
-        const confirmMsg = `❓ <b>Ви впевнені, що хочете відписатись від цього заходу?</b>\n\n📌 <b>${eventName}</b>\n\nДані про вас залишаться в базі, але місце звільниться для інших учасників.`;
-        
-        bot.sendMessage(chatId, confirmMsg, {
-            parse_mode: 'HTML',
-            reply_markup: {
-                keyboard: [
-                    [{ text: "✅ Так, відписатись" }],
-                    [{ text: "❌ Скасувати" }]
-                ],
-                resize_keyboard: true
-            }
-        });
-        return;
     }
 
     if (user.context === 'friend-unregister' && user.friendUnregButtonMap && user.friendUnregButtonMap[text]) {
@@ -12903,6 +12910,7 @@ bot.on('message', async (msg) => {
         delete user.pendingUnregEventName;
         delete user.pendingUnregMode;
         delete user.unregButtonMap;
+        delete user.unregEntries;
         user.context = null;
 
         if (!result || result.status !== 'ok') {
@@ -13401,6 +13409,7 @@ bot.on('message', async (msg) => {
         delete user.pendingUnregEventId;
         delete user.pendingUnregEventName;
         delete user.pendingUnregMode;
+        delete user.unregEntries;
         delete user.pendingFriendUnregKey;
         delete user.pendingFriendUnregEventName;
         delete user.pendingFriendRegistrantName;

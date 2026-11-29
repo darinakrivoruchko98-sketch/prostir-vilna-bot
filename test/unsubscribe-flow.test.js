@@ -237,6 +237,15 @@ test('unsubscribe confirmation flow includes handlers for self and friend unregi
     assert.match(source, /unregisterFromReserve\(chatId, eventId\)/);
 });
 
+test('unsubscribe event selection resolves numbered options even when Telegram returns a shortened label', () => {
+    const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
+
+    assert.match(source, /const eventLabel = Array\.from\(String\(reg\.eventName \|\| ''\)\)\.slice\(0, 28\)\.join\(''\)/);
+    assert.match(source, /const selectedIndexMatch = String\(text \|\| ''\)\.trim\(\)\.match\(\/\^\(\\d\+\)\\\.\/\)/);
+    assert.match(source, /user\.unregEntries \|\| \[\]\)\[Number\(selectedIndexMatch\[1\]\) - 1\]/);
+    assert.match(source, /const sourceList = selectedMode === 'reserve'[\s\S]*?userEventReserveRegistrations\[chatId\]/);
+});
+
 test('reserve promotion does not increment registrations a second time after the sheet update', () => {
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
     const helperStart = source.indexOf('async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {');
