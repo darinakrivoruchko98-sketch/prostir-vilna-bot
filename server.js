@@ -2438,34 +2438,34 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
 }
 
 async function notifyRegistrantAboutRegistration(registrarChatId, event, registrantProfile, options = {}) {
-    const reserveMode = options.reserveMode === true;
-    const fallbackChatId = String(registrarChatId || '').trim();
-    const recipientChatId = await resolveReminderRecipientChatId(fallbackChatId, {
-        registrantPhone: registrantProfile && registrantProfile.phone
-    });
-
-    const recipientChatIdStr = String(recipientChatId || '').trim();
-    if (!recipientChatIdStr) {
-        return;
-    }
-
-    const message = reserveMode
-        ? 'Дякуємо за інтерес до заходів простору "Вільна"!\n\nПоки що немає вільних місць для основної реєстрації. Вас додано до резервного списку.\n\nЯкщо з\'явиться можливість участі, ми повідомимо вас додатково'
-        : 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!';
-
-    const notification = {
-        chatId: recipientChatIdStr,
-        eventId: String(event && event.id || '').trim(),
-        eventName: String(event && event.name || '').trim(),
-        eventDate: event && event.date instanceof Date ? event.date : null,
-        kind: reserveMode ? 'registration-reserve-confirmation' : 'registration-confirmation'
-    };
-
-    if (!registrationNotificationDeduper.shouldSend(notification)) {
-        return;
-    }
-
     try {
+        const reserveMode = options.reserveMode === true;
+        const fallbackChatId = String(registrarChatId || '').trim();
+        const recipientChatId = await resolveReminderRecipientChatId(fallbackChatId, {
+            registrantPhone: registrantProfile && registrantProfile.phone
+        });
+
+        const recipientChatIdStr = String(recipientChatId || '').trim();
+        if (!recipientChatIdStr) {
+            return;
+        }
+
+        const message = reserveMode
+            ? 'Дякуємо за інтерес до заходів простору "Вільна"!\n\nПоки що немає вільних місць для основної реєстрації. Вас додано до резервного списку.\n\nЯкщо з\'явиться можливість участі, ми повідомимо вас додатково'
+            : 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!';
+
+        const notification = {
+            chatId: recipientChatIdStr,
+            eventId: String(event && event.id || '').trim(),
+            eventName: String(event && event.name || '').trim(),
+            eventDate: event && event.date instanceof Date ? event.date : null,
+            kind: reserveMode ? 'registration-reserve-confirmation' : 'registration-confirmation'
+        };
+
+        if (!registrationNotificationDeduper.shouldSend(notification)) {
+            return;
+        }
+
         await bot.sendMessage(recipientChatIdStr, message);
         registrationNotificationDeduper.markSent(notification);
     } catch (error) {
@@ -7101,8 +7101,9 @@ async function registerForSelectedEventUnlocked(chatId, user, providedName, prov
         }
     }
 
-    if (evObj) {
-        await notifyRegistrantAboutRegistration(chatId, evObj, registrantProfile, { reserveMode: false });
+    if (evObj && friendRecord) {
+        void notifyRegistrantAboutRegistration(chatId, evObj, registrantProfile, { reserveMode: false })
+            .catch((error) => logger.warn('Failed to notify friend about registration', error && error.message ? error.message : error));
     }
 
     delete user.selectedEventName;
@@ -7216,7 +7217,10 @@ async function registerForSelectedEventReserveUnlocked(chatId, user, providedNam
     }
 
     saveReminderStateToDisk();
-    await notifyRegistrantAboutRegistration(chatId, event, registrantProfile, { reserveMode: true });
+    if (friendRecord) {
+        void notifyRegistrantAboutRegistration(chatId, event, registrantProfile, { reserveMode: true })
+            .catch((error) => logger.warn('Failed to notify friend about reserve registration', error && error.message ? error.message : error));
+    }
 
     delete user.selectedEventName;
     delete user.selectedEventId;

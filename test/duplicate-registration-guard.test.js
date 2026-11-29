@@ -85,3 +85,15 @@ test('registration confirmation uses a valid reply keyboard and sends undo separ
     assert.ok(eventLine.includes(".replace(/</g, '&lt;')"));
     assert.ok(eventLine.includes(".replace(/>/g, '&gt;')"));
 });
+
+test('optional registration notifications cannot block the primary result message', () => {
+    const notify = extractFunction('notifyRegistrantAboutRegistration');
+    const register = extractFunction('registerForSelectedEventUnlocked');
+    const reserve = extractFunction('registerForSelectedEventReserveUnlocked');
+
+    assert.ok(notify.indexOf('try {') < notify.indexOf('await resolveReminderRecipientChatId('));
+    assert.doesNotMatch(register, /await notifyRegistrantAboutRegistration\(/);
+    assert.doesNotMatch(reserve, /await notifyRegistrantAboutRegistration\(/);
+    assert.match(register, /if \(evObj && friendRecord\) \{\s*void notifyRegistrantAboutRegistration\(/);
+    assert.match(reserve, /if \(friendRecord\) \{\s*void notifyRegistrantAboutRegistration\(/);
+});
