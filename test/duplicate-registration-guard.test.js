@@ -73,3 +73,15 @@ test('stale selectedEventId without a current registration action cannot registe
     const reset = serverSource.slice(serverSource.indexOf('function resetSelectedEventsFlow('), serverSource.indexOf('async function completeSelectedEventsRegistration('));
     assert.match(reset, /delete user\.registrationAction;/);
 });
+
+test('registration confirmation uses a valid reply keyboard and sends undo separately', () => {
+    const start = extractFunction('startSelectedEventsRegistration');
+    assert.match(start, /await bot\.sendMessage\(chatId, messageText, \{\s*parse_mode: 'HTML',\s*reply_markup: replyMarkup\s*\}\);/);
+    assert.match(start, /await bot\.sendMessage\(chatId, 'Якщо потрібно, ви можете скасувати останню реєстрацію:', \{\s*reply_markup: \{\s*inline_keyboard:/);
+    assert.doesNotMatch(start, /Object\.assign\(\{\}, replyMarkup, \{ inline_keyboard:/);
+
+    const eventLine = serverSource.slice(serverSource.indexOf('function formatSelectedEventLine('), serverSource.indexOf('\nfunction getSelectedEventsDetails('));
+    assert.ok(eventLine.includes(".replace(/&/g, '&amp;')"));
+    assert.ok(eventLine.includes(".replace(/</g, '&lt;')"));
+    assert.ok(eventLine.includes(".replace(/>/g, '&gt;')"));
+});

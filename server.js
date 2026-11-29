@@ -5213,11 +5213,15 @@ function formatSelectedEventLine(event) {
         return '';
     }
 
+    const eventName = String(event.name || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
     if (event.date instanceof Date && !Number.isNaN(event.date.getTime())) {
-        return `• ${formatEventDate(event.date)} — ${event.name}`;
+        return `• ${formatEventDate(event.date)} — ${eventName}`;
     }
 
-    return `• ${event.name}`;
+    return `• ${eventName}`;
 }
 
 function getSelectedEventsDetails(selectedEventsList) {
@@ -5597,8 +5601,7 @@ async function startSelectedEventsRegistration(chatId, user, options = {}) {
         isFriendMode ? 'Подругу успішно зареєстровано на' : 'Ви успішно зареєстровані на'
     );
 
-    // build reply markup with optional inline undo for last registered event
-    let replyMarkup = {
+    const replyMarkup = {
         keyboard: isFriendMode
             ? [[{ text: FRIEND_FLOW_BUTTONS.addAnother }], [{ text: NAVIGATION_BUTTONS.menu }]]
             : instantAfisha
@@ -5607,17 +5610,21 @@ async function startSelectedEventsRegistration(chatId, user, options = {}) {
         resize_keyboard: true
     };
 
-    if (!isFriendMode && successEvents && successEvents.length > 0) {
-        const lastEvent = successEvents[successEvents.length - 1];
-        if (lastEvent && lastEvent.id) {
-            replyMarkup = Object.assign({}, replyMarkup, { inline_keyboard: [[{ text: 'Відмінити', callback_data: buildUndoCallbackData(lastEvent.id) }]] });
-        }
-    }
-
     await bot.sendMessage(chatId, messageText, {
         parse_mode: 'HTML',
         reply_markup: replyMarkup
     });
+
+    if (!isFriendMode && successEvents && successEvents.length > 0) {
+        const lastEvent = successEvents[successEvents.length - 1];
+        if (lastEvent && lastEvent.id) {
+            await bot.sendMessage(chatId, 'Якщо потрібно, ви можете скасувати останню реєстрацію:', {
+                reply_markup: {
+                    inline_keyboard: [[{ text: 'Відмінити', callback_data: buildUndoCallbackData(lastEvent.id) }]]
+                }
+            });
+        }
+    }
 
     if (instantAfisha && !isFriendMode) {
         const lastEvent = successEvents[successEvents.length - 1]
