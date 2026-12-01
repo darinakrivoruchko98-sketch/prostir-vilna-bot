@@ -309,6 +309,29 @@ test('admin reserve lookup reads legacy reserve entries from the registration no
   });
 });
 
+test('reserve lookup matches server events using Europe/Kyiv local date and time', async () => {
+  const originalTimezone = process.env.TZ;
+  process.env.TZ = 'Europe/Kyiv';
+
+  try {
+    const reservists = makeReserveQueue(1);
+    await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists }, async ({ event }) => {
+      event.date = new Date(2026, 9, 20, 18, 0);
+      const result = await schedule.getReserveRegistrantsForEvent(event);
+
+      assert.equal(result.status, 'ok');
+      assert.equal(result.registrants.length, 1);
+      assert.equal(result.registrants[0].userId, reservists[0].userId);
+    });
+  } finally {
+    if (originalTimezone === undefined) {
+      delete process.env.TZ;
+    } else {
+      process.env.TZ = originalTimezone;
+    }
+  }
+});
+
 test('an unregistration-created seat promotes the first reservist', async () => {
   const registered = [makeRegistered('Registered 1', '380111111111', '1')];
   const reservists = makeReserveQueue(3);

@@ -47,7 +47,7 @@ test('decrementSheetRegistration removes a registrant from the schedule note and
 
     try {
         const result = await decrementSheetRegistration(
-            { id: 'event-1', name: 'Test Event', date: new Date('2026-08-11T18:00:00Z') },
+            { id: 'event-1', name: 'Test Event', date: new Date(2026, 7, 11, 18, 0) },
             { userId: '42', name: 'Alice', phone: '380123' }
         );
 
@@ -120,7 +120,7 @@ test('decrementSheetRegistration keeps the remaining registrants in the note whe
 
     try {
         const result = await decrementSheetRegistration(
-            { id: 'event-1', name: 'Test Event', date: new Date('2026-08-11T18:00:00Z') },
+            { id: 'event-1', name: 'Test Event', date: new Date(2026, 7, 11, 18, 0) },
             { userId: '42', name: 'Alice', phone: '380111' }
         );
 
@@ -180,7 +180,7 @@ test('incrementSheetRegistration updates the matching row when the event note ha
 
     try {
         const result = await incrementSheetRegistration(
-            { id: 'target-event', name: 'Target Event', date: new Date('2026-10-03T19:00:00Z'), registrations: 3 },
+            { id: 'target-event', name: 'Target Event', date: new Date(2026, 9, 3, 19, 0), registrations: 3 },
             { userId: '42', name: 'Alice', phone: '380123' }
         );
 
