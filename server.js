@@ -2404,9 +2404,19 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
                     && (!candidateName || !registrantName || candidateName === registrantName));
             });
             if (duplicateIndex === -1) {
-                candidates.push({ ...registrant, sheetStatus: status });
+                candidates.push({
+                    ...registrant,
+                    sheetStatus: status,
+                    wasAlsoInReserve: status === 'reserve'
+                });
+            } else if (status === 'reserve') {
+                candidates[duplicateIndex].wasAlsoInReserve = true;
             } else if (status === 'registered') {
-                candidates[duplicateIndex] = { ...registrant, sheetStatus: status };
+                candidates[duplicateIndex] = {
+                    ...registrant,
+                    sheetStatus: status,
+                    wasAlsoInReserve: candidates[duplicateIndex].wasAlsoInReserve === true
+                };
             }
         };
         for (const registrant of sections.reserve) addCandidate(registrant, 'reserve');
@@ -2443,6 +2453,33 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
                     ? normalizeRegistrantPhone(item.registrantPhone) === phoneKey
                     : normalizeRegistrantName(item.registrantName) === normalizeRegistrantName(registrantName))
             ));
+            const previousStatus = registration && registration.manualRegistrationSheetStatus
+                || (wasInReserveState ? 'reserve' : '');
+            const shouldCheckManualPromotion = registrant.sheetStatus === 'registered'
+                && previousStatus !== 'registered'
+                && (wasInReserveState
+                    || registrant.wasAlsoInReserve === true
+                    || registrant.ageOverride === true);
+            let isManualPromotion = false;
+
+            if (shouldCheckManualPromotion) {
+                const promotion = await scheduleSheetUtils.promoteManualReserveRegistrantToRegistration(event, registrant);
+                if (promotion && promotion.status === 'promoted') {
+                    isManualPromotion = true;
+                } else if (promotion && promotion.status === 'no-seats') {
+                    continue;
+                } else if (!(promotion && promotion.status === 'not-in-reserve'
+                    && previousStatus !== 'reserve'
+                    && !wasInReserveState
+                    && registrant.wasAlsoInReserve !== true)) {
+                    logger.warn(
+                        'Manual reserve promotion was not applied',
+                        event.id,
+                        promotion && promotion.status ? promotion.status : 'unknown'
+                    );
+                    continue;
+                }
+            }
 
             if (!registration) {
                 registration = {
@@ -2457,7 +2494,7 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
                     manualRegistrationDetectedAt: new Date().toISOString(),
                     manualRegistrationConfirmed: true,
                     manualRegistrationSheetStatus: registrant.sheetStatus,
-                    manualPromotionNotificationPending: registrant.sheetStatus === 'registered' && wasInReserveState,
+                    manualPromotionNotificationPending: isManualPromotion,
                     manualPromotionNotificationAttempts: 0,
                     manualPromotionNotificationAttemptAt: ''
                 };
@@ -2469,9 +2506,7 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
                 hasReminderChanges = true;
                 addedRegistrations += 1;
             } else {
-                const previousStatus = registration.manualRegistrationSheetStatus
-                    || (wasInReserveState ? 'reserve' : '');
-                if (registrant.sheetStatus === 'registered' && previousStatus === 'reserve') {
+                if (isManualPromotion) {
                     registration.manualPromotionNotificationPending = true;
                     registration.manualRegistrationConfirmed = false;
                 }
@@ -6235,6 +6270,9 @@ async function loadEventsFromSheetOnce() {
             await notifyUsersAboutCancelledEvents(cancelledEvents);
         }
 
+        // Process explicit manual promotions before FIFO reserve promotion uses any newly available seats.
+        await syncManualRegistrationsFromScheduleNotes({ forceRefresh: heavySyncDue });
+
         for (const event of events) {
             const availableSeats = await getSeatsLeft(event.id);
             if (availableSeats <= 0) continue;
@@ -6261,8 +6299,6 @@ async function loadEventsFromSheetOnce() {
         }
 
         syncReminderRegistrationsWithEvents();
-        // Індекс нотаток кешується на 60 с; примусово оновлюємо лише коли змінився розклад.
-        await syncManualRegistrationsFromScheduleNotes({ forceRefresh: heavySyncDue });
         if (heavySyncDue) {
             lastHeavyScheduleSyncAt = Date.now();
         }

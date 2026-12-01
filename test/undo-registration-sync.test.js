@@ -49,6 +49,7 @@ test('register → undo → note entry removed → repeated sync does not restor
     recordFeedbackCandidate: () => {},
     saveReminderStateToDisk: () => {},
     sendManualRegistrationConfirmation: async () => {},
+    scheduleSheetUtils: { promoteManualReserveRegistrantToRegistration: async () => ({ status: 'promoted' }) },
     logger: { warn() {} },
     findScheduleRowByEvent: async () => ({ scheduleSheet: 's', rowIndex: 0 }),
     getScheduleCellNote: async () => state.note,

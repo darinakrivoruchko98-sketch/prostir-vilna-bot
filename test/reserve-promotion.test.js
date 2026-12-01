@@ -17,22 +17,30 @@ function createReserveNote(reservists) {
   ].join('\n');
 }
 
-function createRegisteredNote(registrants) {
+function createRegisteredNote(registrants, reserve = []) {
   return schedule.buildScheduleNoteText({
     registered: registrants,
+    reserve,
     registrationsCount: registrants.length,
     eventId: fixtureEvent.id
   });
 }
 
-async function withScheduleSheet({ remaining, registrations, registered, reservists, failBatchUpdate = false }, run) {
+async function withScheduleSheet({
+  remaining,
+  registrations,
+  registered,
+  reservists,
+  registeredReserve = [],
+  failBatchUpdate = false
+}, run) {
   const originalClient = state.sheetsClient;
   const originalSpreadsheetId = config.SPREADSHEET_ID;
   const originalCandidates = config.SCHEDULE_SHEET_CANDIDATES;
   const originalEvents = state.events;
   const values = { remaining, registrations, reserveCount: reservists.length };
   const notes = {
-    registered: createRegisteredNote(registered),
+    registered: createRegisteredNote(registered, registeredReserve),
     reserve: createReserveNote(reservists)
   };
   const batchRequests = [];
@@ -70,7 +78,10 @@ async function withScheduleSheet({ remaining, registrations, registered, reservi
         }
         if (args && args.range === 'Розклад!D1:E1') {
           return { data: { values: [[String(values.remaining), String(values.registrations)]] } };
-          }
+        }
+        if (args && args.range === 'Розклад!D1:F1') {
+          return { data: { values: [[String(values.remaining), String(values.registrations), String(values.reserveCount)]] } };
+        }
           return { data: { values: [] } };
         },
         update: async (args) => {
@@ -95,6 +106,7 @@ async function withScheduleSheet({ remaining, registrations, registered, reservi
             if (column === 3) {
               values.remaining = cells[0].userEnteredValue.numberValue;
               values.registrations = cells[1].userEnteredValue.numberValue;
+              if (cells[2]) values.reserveCount = cells[2].userEnteredValue.numberValue;
             } else if (column === 5) {
               values.reserveCount = cells[0].userEnteredValue.numberValue;
             }
@@ -177,6 +189,51 @@ test('a failed Sheets promotion preserves the open seat and FIFO reserve', async
     assert.match(notes.reserve, /Reserve 2/);
     assert.doesNotMatch(notes.registered, /Reserve 1/);
     assert.equal(event.registrations, 1);
+  });
+});
+
+test('one marked entry in the registered note updates counts and removes the person from reserve', async () => {
+  const person = makeRegistered('Олена', '380501112233', '50');
+  const markedPerson = { ...person, ageOverride: true };
+
+  await withScheduleSheet({
+    remaining: 1,
+    registrations: 1,
+    registered: [markedPerson],
+    registeredReserve: [person],
+    reservists: [person]
+  }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteManualReserveRegistrantToRegistration(event, markedPerson);
+
+    assert.equal(result.status, 'promoted');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 2);
+    assert.equal(values.reserveCount, 0);
+    assert.match(notes.registered, /\[ВІКОВИЙ ВИНЯТОК\] Олена/);
+    assert.doesNotMatch(notes.registered, /Резерв: 1/);
+    assert.match(notes.reserve, /Резерв: 0/);
+    assert.doesNotMatch(notes.reserve, /Олена/);
+  });
+});
+
+test('manual promotion leaves the sheet unchanged when no seats are available', async () => {
+  const person = makeRegistered('Олена', '380501112233', '50');
+  const markedPerson = { ...person, ageOverride: true };
+
+  await withScheduleSheet({
+    remaining: 0,
+    registrations: 1,
+    registered: [markedPerson],
+    registeredReserve: [person],
+    reservists: [person]
+  }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteManualReserveRegistrantToRegistration(event, markedPerson);
+
+    assert.equal(result.status, 'no-seats');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 1);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.reserve, /Олена/);
   });
 });
 

@@ -1539,6 +1539,142 @@ async function promoteFirstReserveRegistrantToRegistration(event, options = {}) 
     return withRegistrationLock(event && event.id, () => promoteFirstReserveRegistrantToRegistrationUnlocked(event, options));
 }
 
+async function promoteManualReserveRegistrantToRegistrationUnlocked(event, registrant) {
+    if (!event || !registrant || !state.sheetsClient || !config.SPREADSHEET_ID) {
+        return { status: 'no-client' };
+    }
+
+    const match = await findScheduleRowForEvent(event);
+    if (!match) {
+        return { status: 'not-found' };
+    }
+
+    const valuesResponse = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
+        spreadsheetId: config.SPREADSHEET_ID,
+        range: `${match.scheduleSheet}!D${match.rowIndex + 1}:F${match.rowIndex + 1}`
+    }));
+    const values = (valuesResponse.data && valuesResponse.data.values && valuesResponse.data.values[0]) || [];
+    const remainingSeats = Math.max(0, parseInt(values[0] || '0', 10) || 0);
+    if (remainingSeats <= 0) {
+        return { status: 'no-seats' };
+    }
+
+    const registeredNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'E');
+    const registeredSections = parseScheduleNoteSections(registeredNote);
+    const areSameRegistrants = (left, right) => {
+        const leftUserId = normalizeRegistrantUserId(left && left.userId);
+        const rightUserId = normalizeRegistrantUserId(right && right.userId);
+        if (leftUserId && rightUserId) return leftUserId === rightUserId;
+
+        const leftName = normalizeRegistrantName(left && left.name);
+        const rightName = normalizeRegistrantName(right && right.name);
+        const leftPhone = normalizeRegistrantPhone(left && left.phone);
+        const rightPhone = normalizeRegistrantPhone(right && right.phone);
+        if (leftName && leftPhone && rightName && rightPhone) {
+            return leftName === rightName && leftPhone === rightPhone;
+        }
+        if (leftPhone && rightPhone) return leftPhone === rightPhone;
+        return Boolean(leftName && rightName && leftName === rightName);
+    };
+    const isSameRegistrant = (candidate) => areSameRegistrants(candidate, registrant);
+
+    if (!registeredSections.registered.some(isSameRegistrant)) {
+        return { status: 'not-registered' };
+    }
+
+    const reserveNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'F');
+    const reserveFromF = parseReserveRegistrantsFromNote(reserveNote);
+    const reserveCandidates = reserveFromF.slice();
+    for (const candidate of registeredSections.reserve) {
+        if (!reserveCandidates.some((reserveEntry) => areSameRegistrants(reserveEntry, candidate))) {
+            reserveCandidates.push(candidate);
+        }
+    }
+    if (!reserveCandidates.some(isSameRegistrant)) {
+        return { status: 'not-in-reserve' };
+    }
+
+    const remainingReserve = reserveCandidates.filter((candidate) => !isSameRegistrant(candidate));
+    const registeredCount = Math.max(0, parseInt(values[1] || '0', 10) || 0);
+    const nextRemainingSeats = remainingSeats - 1;
+    const nextRegistrations = registeredCount + 1;
+    const nextRegisteredNote = buildScheduleNoteText({
+        registered: registeredSections.registered,
+        reserve: remainingReserve,
+        registrationsCount: nextRegistrations,
+        eventId: event.id
+    });
+    const nextReserveNote = buildReserveNoteFromList(remainingReserve.length, remainingReserve, event.id);
+    const sheetId = await getSheetIdByTitle(config.SPREADSHEET_ID, match.scheduleSheet);
+    if (sheetId === null || sheetId === undefined) {
+        throw new Error(`Cannot find sheet id for ${match.scheduleSheet}`);
+    }
+
+    await retryRequest(() => state.sheetsClient.spreadsheets.batchUpdate({
+        spreadsheetId: config.SPREADSHEET_ID,
+        requestBody: {
+            requests: [
+                {
+                    updateCells: {
+                        range: {
+                            sheetId,
+                            startRowIndex: match.rowIndex,
+                            endRowIndex: match.rowIndex + 1,
+                            startColumnIndex: 3,
+                            endColumnIndex: 6
+                        },
+                        rows: [{ values: [
+                            { userEnteredValue: { numberValue: nextRemainingSeats } },
+                            { userEnteredValue: { numberValue: nextRegistrations } },
+                            { userEnteredValue: { numberValue: remainingReserve.length } }
+                        ] }],
+                        fields: 'userEnteredValue'
+                    }
+                },
+                {
+                    repeatCell: {
+                        range: {
+                            sheetId,
+                            startRowIndex: match.rowIndex,
+                            endRowIndex: match.rowIndex + 1,
+                            startColumnIndex: 4,
+                            endColumnIndex: 5
+                        },
+                        cell: { note: nextRegisteredNote },
+                        fields: 'note'
+                    }
+                },
+                {
+                    repeatCell: {
+                        range: {
+                            sheetId,
+                            startRowIndex: match.rowIndex,
+                            endRowIndex: match.rowIndex + 1,
+                            startColumnIndex: 5,
+                            endColumnIndex: 6
+                        },
+                        cell: { note: nextReserveNote },
+                        fields: 'note'
+                    }
+                }
+            ]
+        }
+    }));
+    invalidateCache('schedule');
+    invalidateCache('schedule-note-index');
+
+    event.registrations = nextRegistrations;
+    event.reserveCount = remainingReserve.length;
+    event.seats = remainingSeats + registeredCount;
+    return { status: 'promoted', promoted: registrant };
+}
+
+async function promoteManualReserveRegistrantToRegistration(event, registrant) {
+    return withRegistrationLock(event && event.id, () => (
+        promoteManualReserveRegistrantToRegistrationUnlocked(event, registrant)
+    ));
+}
+
 async function incrementSheetRegistration(event, fallbackRegistrant) {
     return withRegistrationLock(event && event.id, () => incrementSheetRegistrationUnlocked(event, fallbackRegistrant));
 }
@@ -1553,6 +1689,7 @@ module.exports = {
     incrementSheetRegistration,
     isRegistrantAlreadyInEventNote,
     parseScheduleNoteSections,
+    promoteManualReserveRegistrantToRegistration,
     promoteFirstReserveRegistrantToRegistration,
     promoteReserveRegistrantsIfNeeded,
     reconcileBirthYearRegistrationLists,
