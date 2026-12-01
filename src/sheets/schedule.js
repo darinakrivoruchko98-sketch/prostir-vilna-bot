@@ -226,7 +226,8 @@ function normalizeRegistrantUserId(value) {
 function formatRegistrantLine(item, index) {
     const name = item.name || `user ${item.userId}`;
     const phone = item.phone || 'без номера';
-    return `${index + 1}. ${name}${phone ? ` | ${phone}` : ''}`;
+    const ageOverride = item.ageOverride === true ? '[ВІКОВИЙ ВИНЯТОК] ' : '';
+    return `${index + 1}. ${ageOverride}${name}${phone ? ` | ${phone}` : ''}`;
 }
 
 function registrantIdentityKey(item) {
@@ -292,7 +293,8 @@ function sanitizeAndDedupeRegistrants(list) {
         const item = {
             userId: String((raw && raw.userId) || '').trim(),
             name: String((raw && raw.name) || '').trim(),
-            phone: String((raw && raw.phone) || '').trim()
+            phone: String((raw && raw.phone) || '').trim(),
+            ageOverride: raw && raw.ageOverride === true
         };
 
         if (!(item.userId || item.name || item.phone)) continue;
@@ -335,13 +337,16 @@ function parseScheduleNoteSections(noteText) {
         const match = line.match(/^\s*\d+\.\s*(.*?)\s*(?:\||[—-])\s*(.*?)\s*$/);
         if (!match) continue;
 
-        const rawName = String(match[1] || '').trim();
+        const markedName = String(match[1] || '').trim();
+        const ageOverride = /^\[ВІКОВИЙ ВИНЯТОК\]\s*/i.test(markedName);
+        const rawName = markedName.replace(/^\[ВІКОВИЙ ВИНЯТОК\]\s*/i, '').trim();
         const rawPhone = String(match[2] || '').trim();
         const userMatch = rawName.match(/^user\s+(\d+)$/i);
         const entry = {
             userId: userMatch ? String(userMatch[1] || '').trim() : '',
             name: userMatch ? '' : rawName,
-            phone: /^без\s+номера$/i.test(rawPhone) ? '' : rawPhone
+            phone: /^без\s+номера$/i.test(rawPhone) ? '' : rawPhone,
+            ageOverride
         };
 
         if (currentSection === 'reserve') {
@@ -922,7 +927,7 @@ async function reconcileBirthYearRegistrationLists(event) {
         seen.add(key);
 
         const birthYear = getCandidateBirthYear(candidate);
-        if (birthYear !== null && birthYear <= 1976) {
+        if (birthYear !== null && birthYear <= 1976 && candidate.ageOverride !== true) {
             moved.push(candidate);
             if (!reserveUnique.some((item) => {
                 const itemUserId = normalizeRegistrantUserId(item.userId);

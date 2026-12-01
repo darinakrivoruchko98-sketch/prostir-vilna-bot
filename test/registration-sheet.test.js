@@ -6,6 +6,12 @@ function testScheduleNoteFormatting() {
   const sections = parseScheduleNoteSections(note);
   assert.strictEqual(sections.registered.length, 1);
   assert.strictEqual(sections.reserve.length, 1);
+  const overrideNote = buildScheduleNoteText({
+    registered: [{ name: 'Олена', phone: '380501112233', ageOverride: true }],
+    registrationsCount: 1
+  });
+  assert.match(overrideNote, /\[ВІКОВИЙ ВИНЯТОК\] Олена/);
+  assert.equal(parseScheduleNoteSections(overrideNote).registered[0].ageOverride, true);
   const rebuilt = buildScheduleNoteText({ registered: sections.registered, reserve: sections.reserve, registrationsCount: 1, eventId: 'test-event' });
   assert.ok(rebuilt.includes('Зареєстровано: 1'));
   assert.ok(rebuilt.includes('EVENT_ID:test-event'));

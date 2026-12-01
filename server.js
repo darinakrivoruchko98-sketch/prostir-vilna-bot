@@ -783,7 +783,11 @@ function normalizeReminderRegistration(raw) {
         reminded1h: raw.reminded1h === true,
         manualRegistrationSource: String(raw.manualRegistrationSource || '').trim(),
         manualRegistrationDetectedAt: raw.manualRegistrationDetectedAt ? String(raw.manualRegistrationDetectedAt) : '',
-        manualRegistrationConfirmed: raw.manualRegistrationConfirmed === true
+        manualRegistrationConfirmed: raw.manualRegistrationConfirmed === true,
+        manualRegistrationSheetStatus: String(raw.manualRegistrationSheetStatus || '').trim(),
+        manualPromotionNotificationPending: raw.manualPromotionNotificationPending === true,
+        manualPromotionNotificationAttempts: Number(raw.manualPromotionNotificationAttempts) || 0,
+        manualPromotionNotificationAttemptAt: String(raw.manualPromotionNotificationAttemptAt || '')
     };
 }
 
@@ -1514,7 +1518,11 @@ function saveReminderStateToDisk() {
                         manualRegistrationDetectedAt: registration.manualRegistrationDetectedAt
                             ? String(registration.manualRegistrationDetectedAt)
                             : '',
-                        manualRegistrationConfirmed: registration.manualRegistrationConfirmed === true
+                        manualRegistrationConfirmed: registration.manualRegistrationConfirmed === true,
+                        manualRegistrationSheetStatus: String(registration.manualRegistrationSheetStatus || ''),
+                        manualPromotionNotificationPending: registration.manualPromotionNotificationPending === true,
+                        manualPromotionNotificationAttempts: Number(registration.manualPromotionNotificationAttempts) || 0,
+                        manualPromotionNotificationAttemptAt: String(registration.manualPromotionNotificationAttemptAt || '')
                     };
                 })
                 .filter(Boolean);
@@ -2350,7 +2358,7 @@ function schedulePendingManualNoteConfirmations() {
     }
 }
 
-// Лише відновлює userEventRegistrations з нотаток для нагадувань; повідомлень користувачам не надсилає.
+// Відновлює статуси з нотаток і сповіщає лише про явне переведення з резерву.
 async function syncManualRegistrationsFromScheduleNotes(options = {}) {
     if (!SPREADSHEET_ID || !sheetsClient) {
         return;
@@ -2381,8 +2389,30 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
             continue;
         }
 
-        const registrants = parseRegistrantsFromNote(noteText);
-        for (const registrant of registrants) {
+        const sections = parseScheduleNoteSections(noteText);
+        const candidates = [];
+        const addCandidate = (registrant, status) => {
+            const duplicateIndex = candidates.findIndex((candidate) => {
+                const candidateUserId = normalizeRegistrantUserId(candidate.userId);
+                const registrantUserId = normalizeRegistrantUserId(registrant.userId);
+                if (candidateUserId && registrantUserId && candidateUserId === registrantUserId) return true;
+                const candidatePhone = normalizeRegistrantPhone(candidate.phone);
+                const registrantPhone = normalizeRegistrantPhone(registrant.phone);
+                const candidateName = normalizeRegistrantName(candidate.name);
+                const registrantName = normalizeRegistrantName(registrant.name);
+                return Boolean(candidatePhone && registrantPhone && candidatePhone === registrantPhone
+                    && (!candidateName || !registrantName || candidateName === registrantName));
+            });
+            if (duplicateIndex === -1) {
+                candidates.push({ ...registrant, sheetStatus: status });
+            } else if (status === 'registered') {
+                candidates[duplicateIndex] = { ...registrant, sheetStatus: status };
+            }
+        };
+        for (const registrant of sections.reserve) addCandidate(registrant, 'reserve');
+        for (const registrant of sections.registered) addCandidate(registrant, 'registered');
+
+        for (const registrant of candidates) {
             const phoneKey = normalizeRegistrantPhone(registrant && registrant.phone);
             const noteUserId = Number(String(registrant && registrant.userId || '').trim());
             let recipientChatId = '';
@@ -2400,31 +2430,90 @@ async function syncManualRegistrationsFromScheduleNotes(options = {}) {
                 userEventRegistrations[recipientChatId] = [];
             }
 
-            const alreadyAdded = userEventRegistrations[recipientChatId]
-                .some((registration) => registration.eventId === event.id
-                    && (!phoneKey || normalizeRegistrantPhone(registration.registrantPhone) === phoneKey));
-            if (alreadyAdded) {
-                continue;
+            const registrantName = String(registrant && registrant.name || '').trim();
+            const registrantPhone = String(registrant && registrant.phone || '').trim();
+            const registrations = userEventRegistrations[recipientChatId];
+            let registration = registrations.find((item) => item.eventId === event.id
+                && (phoneKey
+                    ? normalizeRegistrantPhone(item.registrantPhone) === phoneKey
+                    : normalizeRegistrantName(item.registrantName) === normalizeRegistrantName(registrantName)));
+            const wasInReserveState = (userEventReserveRegistrations[recipientChatId] || []).some((item) => (
+                item.eventId === event.id
+                && (phoneKey
+                    ? normalizeRegistrantPhone(item.registrantPhone) === phoneKey
+                    : normalizeRegistrantName(item.registrantName) === normalizeRegistrantName(registrantName))
+            ));
+
+            if (!registration) {
+                registration = {
+                    eventId: event.id,
+                    eventName: event.name,
+                    eventDate: event.date,
+                    registrantName,
+                    registrantPhone,
+                    reminded24h: false,
+                    reminded1h: false,
+                    manualRegistrationSource: 'sheet-note',
+                    manualRegistrationDetectedAt: new Date().toISOString(),
+                    manualRegistrationConfirmed: true,
+                    manualRegistrationSheetStatus: registrant.sheetStatus,
+                    manualPromotionNotificationPending: registrant.sheetStatus === 'registered' && wasInReserveState,
+                    manualPromotionNotificationAttempts: 0,
+                    manualPromotionNotificationAttemptAt: ''
+                };
+                if (registration.manualPromotionNotificationPending) {
+                    registration.manualRegistrationConfirmed = false;
+                }
+                registrations.push(registration);
+                recordFeedbackCandidate(recipientChatId, event.date, event.name);
+                hasReminderChanges = true;
+                addedRegistrations += 1;
+            } else {
+                const previousStatus = registration.manualRegistrationSheetStatus
+                    || (wasInReserveState ? 'reserve' : '');
+                if (registrant.sheetStatus === 'registered' && previousStatus === 'reserve') {
+                    registration.manualPromotionNotificationPending = true;
+                    registration.manualRegistrationConfirmed = false;
+                }
+                registration.manualPromotionNotificationAttempts = Number(registration.manualPromotionNotificationAttempts) || 0;
+                registration.manualPromotionNotificationAttemptAt = String(registration.manualPromotionNotificationAttemptAt || '');
+                if (registration.manualRegistrationSheetStatus !== registrant.sheetStatus) {
+                    registration.manualRegistrationSheetStatus = registrant.sheetStatus;
+                    hasReminderChanges = true;
+                }
             }
 
-            const detectedAtIso = new Date().toISOString();
-            const registration = {
-                eventId: event.id,
-                eventName: event.name,
-                eventDate: event.date,
-                registrantName: String(registrant && registrant.name || '').trim(),
-                registrantPhone: String(registrant && registrant.phone || '').trim(),
-                reminded24h: false,
-                reminded1h: false,
-                manualRegistrationSource: 'sheet-note',
-                manualRegistrationDetectedAt: detectedAtIso,
-                manualRegistrationConfirmed: true
-            };
+            if (registrant.sheetStatus === 'registered') {
+                const reserves = userEventReserveRegistrations[recipientChatId] || [];
+                const nextReserves = reserves.filter((item) => !(item.eventId === event.id
+                    && (phoneKey
+                        ? normalizeRegistrantPhone(item.registrantPhone) === phoneKey
+                        : normalizeRegistrantName(item.registrantName) === normalizeRegistrantName(registrantName))));
+                if (nextReserves.length !== reserves.length) {
+                    if (nextReserves.length > 0) userEventReserveRegistrations[recipientChatId] = nextReserves;
+                    else delete userEventReserveRegistrations[recipientChatId];
+                    hasReminderChanges = true;
+                }
+            }
 
-            userEventRegistrations[recipientChatId].push(registration);
-            recordFeedbackCandidate(recipientChatId, event.date, event.name);
-            hasReminderChanges = true;
-            addedRegistrations += 1;
+            if (registrant.sheetStatus === 'registered' && registration.manualPromotionNotificationPending
+                && registration.manualPromotionNotificationAttempts < 5) {
+                const lastAttempt = Date.parse(registration.manualPromotionNotificationAttemptAt || '');
+                if (!Number.isFinite(lastAttempt) || Date.now() - lastAttempt >= 60_000) {
+                    registration.manualPromotionNotificationAttemptAt = new Date().toISOString();
+                    hasReminderChanges = true;
+                    try {
+                        await sendManualRegistrationConfirmation(recipientChatId, registration);
+                        registration.manualPromotionNotificationPending = false;
+                        registration.manualRegistrationConfirmed = true;
+                        hasReminderChanges = true;
+                    } catch (notifyError) {
+                        registration.manualPromotionNotificationAttempts += 1;
+                        hasReminderChanges = true;
+                        logger.warn('Failed to notify manually promoted reserve user', recipientChatId, notifyError && notifyError.message ? notifyError.message : notifyError);
+                    }
+                }
+            }
         }
     }
 
@@ -3947,7 +4036,9 @@ function parseScheduleNoteSections(noteText) {
         }
         seen.add(key);
 
-        const entry = { name, phone };
+        const ageOverride = /^\[ВІКОВИЙ ВИНЯТОК\]\s*/i.test(name);
+        name = name.replace(/^\[ВІКОВИЙ ВИНЯТОК\]\s*/i, '').trim();
+        const entry = { name, phone, ageOverride };
         if (userId) entry.userId = userId;
         if (raw) entry.raw = raw;
 
@@ -4216,7 +4307,8 @@ function formatRegistrantNoteLine(item, index) {
     const phone = String((item && item.phone) || '').trim();
     const userId = String((item && item.userId) || '').trim();
     const tail = [phone, userId].filter(Boolean).join(' | ');
-    return `${index + 1}. ${name}${tail ? ` | ${tail}` : ''}`;
+    const ageOverride = item && item.ageOverride === true ? '[ВІКОВИЙ ВИНЯТОК] ' : '';
+    return `${index + 1}. ${ageOverride}${name}${tail ? ` | ${tail}` : ''}`;
 }
 
 // reserveEntries дозволяє зберегти секцію "Резерв:" незмінною при перезаписі нотатки,
