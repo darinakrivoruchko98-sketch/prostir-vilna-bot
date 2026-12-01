@@ -1725,6 +1725,7 @@ const MAIN_MENU_BUTTONS = {
     violenceHelp: '🕊️ Допомога при насильстві',
     reminders: '🔔 Нагадування',
     statistics: '🧮 Статистика',
+    adminReserve: '🕓 Додати з резерву',
     contacts: '📞 Контакти'
 };
 
@@ -7739,6 +7740,9 @@ async function processParsedEvents(parsedEvents) {
         for (let index = 0; index < menuButtons.length; index += 2) {
             keyboard.push(menuButtons.slice(index, index + 2).map((text) => ({ text })));
         }
+        if (isAdminUserId(chatId)) {
+            keyboard.push([{ text: MAIN_MENU_BUTTONS.adminReserve }]);
+        }
         return keyboard;
     }
 
@@ -7758,6 +7762,281 @@ async function processParsedEvents(parsedEvents) {
         }
 
         return ADMIN_CHAT_IDS.includes(normalizedChatId);
+    }
+
+    const ADMIN_RESERVE_FLOW_BUTTONS = {
+        cancel: '❌ Скасувати',
+        backToEvents: '⬅️ До списку заходів',
+        backToPeople: '⬅️ Назад до вибору людей',
+        togglePrefix: '☐ ',
+        selectedPrefix: '☑️ ',
+        confirm: '✅ Додати вибраних',
+        confirmYes: '✅ Так, додати'
+    };
+
+    function clearAdminReserveFlow(user) {
+        if (user) {
+            delete user.adminReserveFlow;
+        }
+    }
+
+    function getAdminReserveMainMenuMarkup(chatId) {
+        return {
+            keyboard: getMainMenuKeyboard(chatId),
+            resize_keyboard: true
+        };
+    }
+
+    function buildAdminReserveEventKeyboard(events) {
+        const eventButtons = {};
+        const keyboard = events.map((event, index) => {
+            const name = String(event.name || 'Захід').trim().slice(0, 32);
+            const dateLabel = event.date instanceof Date
+                ? `${formatSheetDate(event.date)} ${formatSheetTime(event.date)}`
+                : '';
+            const buttonText = `${index + 1}. ${name}${dateLabel ? ` — ${dateLabel}` : ''}`;
+            eventButtons[buttonText] = String(event.id);
+            return [{ text: buttonText }];
+        });
+        keyboard.push([{ text: ADMIN_RESERVE_FLOW_BUTTONS.cancel }]);
+        return { keyboard, eventButtons };
+    }
+
+    function buildAdminReservePeopleKeyboard(flow) {
+        const keyboard = flow.registrants.map((person, index) => {
+            const name = String(person.name || 'Без імені').trim().slice(0, 45);
+            const prefix = flow.selectedIndexes.includes(index)
+                ? ADMIN_RESERVE_FLOW_BUTTONS.selectedPrefix
+                : ADMIN_RESERVE_FLOW_BUTTONS.togglePrefix;
+            return [{ text: `${prefix}${index + 1}. ${name}` }];
+        });
+        keyboard.push([{ text: ADMIN_RESERVE_FLOW_BUTTONS.confirm }]);
+        keyboard.push([{ text: ADMIN_RESERVE_FLOW_BUTTONS.backToEvents }]);
+        keyboard.push([{ text: ADMIN_RESERVE_FLOW_BUTTONS.cancel }]);
+        return keyboard;
+    }
+
+    async function showAdminReserveEvents(chatId, user) {
+        const events = getAllEvents()
+            .filter((event) => event && event.date instanceof Date && event.date > new Date())
+            .sort((left, right) => left.date - right.date);
+        if (events.length === 0) {
+            clearAdminReserveFlow(user);
+            await bot.sendMessage(chatId, 'Немає майбутніх заходів для вибору.', {
+                reply_markup: getAdminReserveMainMenuMarkup(chatId)
+            });
+            return;
+        }
+
+        const { keyboard, eventButtons } = buildAdminReserveEventKeyboard(events);
+        user.adminReserveFlow = { step: 'event', eventButtons };
+        await bot.sendMessage(chatId, '🕓 Оберіть захід, з резерву якого потрібно додати людей:', {
+            reply_markup: { keyboard, resize_keyboard: true }
+        });
+    }
+
+    async function showAdminReservePeople(chatId, user, flow) {
+        const peopleLines = flow.registrants.map((person, index) => {
+            const phone = String(person.phone || '').trim();
+            return `${index + 1}. ${person.name || 'Без імені'}${phone ? ` — ${phone}` : ''}`;
+        });
+        const selectedCount = flow.selectedIndexes.length;
+        await bot.sendMessage(chatId,
+            `👥 Оберіть людей для додавання на захід «${flow.eventName}».\n` +
+            `Натискайте на імена, щоб позначити або зняти позначку. Обрано: ${selectedCount}.\n\n` +
+            peopleLines.join('\n'), {
+                reply_markup: {
+                    keyboard: buildAdminReservePeopleKeyboard(flow),
+                    resize_keyboard: true
+                }
+            });
+    }
+
+    async function startAdminReserveFlow(chatId, chatType) {
+        if (chatType !== 'private' || !isAdminUserId(chatId)) {
+            await bot.sendMessage(chatId, '⛔ Ця дія доступна лише адміністратору в особистому чаті.');
+            return;
+        }
+        const user = users[chatId] || (users[chatId] = { step: 0 });
+        clearAdminReserveFlow(user);
+        await showAdminReserveEvents(chatId, user);
+    }
+
+    async function handleAdminReserveFlowMessage(chatId, user, text) {
+        const flow = user.adminReserveFlow;
+        if (text === ADMIN_RESERVE_FLOW_BUTTONS.cancel || text === NAVIGATION_BUTTONS.menu) {
+            clearAdminReserveFlow(user);
+            await bot.sendMessage(chatId, 'Дію скасовано. 🔐 Меню адміністратора:', {
+                reply_markup: getAdminReserveMainMenuMarkup(chatId)
+            });
+            return;
+        }
+
+        if (flow.step === 'event') {
+            const eventId = flow.eventButtons[text];
+            const event = eventId && getAllEvents().find((item) => String(item.id) === eventId);
+            if (!event) {
+                await showAdminReserveEvents(chatId, user);
+                return;
+            }
+
+            try {
+                const reserveResult = await scheduleSheetUtils.getReserveRegistrantsForEvent(event);
+                if (reserveResult.status !== 'ok') {
+                    throw new Error(reserveResult.status === 'no-client'
+                        ? 'Google Sheets зараз недоступні.'
+                        : 'Не вдалося знайти захід у таблиці розкладу.');
+                }
+                if (reserveResult.registrants.length === 0) {
+                    await bot.sendMessage(chatId, `У резерві заходу «${event.name}» людей не знайдено.`, {
+                        reply_markup: getAdminReserveMainMenuMarkup(chatId)
+                    });
+                    clearAdminReserveFlow(user);
+                    return;
+                }
+
+                user.adminReserveFlow = {
+                    step: 'people',
+                    eventId: String(event.id),
+                    eventName: String(event.name || ''),
+                    registrants: reserveResult.registrants,
+                    selectedIndexes: []
+                };
+                await showAdminReservePeople(chatId, user, user.adminReserveFlow);
+            } catch (error) {
+                console.error('❌ Не вдалося завантажити резерв для адміністратора:', error && error.message ? error.message : error);
+                clearAdminReserveFlow(user);
+                await bot.sendMessage(chatId, `❌ Не вдалося завантажити резерв: ${error.message}`, {
+                    reply_markup: getAdminReserveMainMenuMarkup(chatId)
+                });
+            }
+            return;
+        }
+
+        if (flow.step === 'people') {
+            if (text === ADMIN_RESERVE_FLOW_BUTTONS.backToEvents) {
+                await showAdminReserveEvents(chatId, user);
+                return;
+            }
+            if (text === ADMIN_RESERVE_FLOW_BUTTONS.confirm) {
+                if (flow.selectedIndexes.length === 0) {
+                    await bot.sendMessage(chatId, 'Спочатку оберіть принаймні одну людину.', {
+                        reply_markup: {
+                            keyboard: buildAdminReservePeopleKeyboard(flow),
+                            resize_keyboard: true
+                        }
+                    });
+                    return;
+                }
+                flow.step = 'confirm';
+                const names = flow.selectedIndexes
+                    .map((index) => flow.registrants[index] && flow.registrants[index].name || 'Без імені')
+                    .join('\n• ');
+                await bot.sendMessage(chatId,
+                    `Підтвердіть додавання до заходу «${flow.eventName}»:\n\n• ${names}`, {
+                        reply_markup: {
+                            keyboard: [
+                                [{ text: ADMIN_RESERVE_FLOW_BUTTONS.confirmYes }],
+                                [{ text: ADMIN_RESERVE_FLOW_BUTTONS.backToPeople }],
+                                [{ text: ADMIN_RESERVE_FLOW_BUTTONS.cancel }]
+                            ],
+                            resize_keyboard: true
+                        }
+                    });
+                return;
+            }
+
+            const selectedButton = flow.registrants.findIndex((person, index) => {
+                const name = String(person.name || 'Без імені').trim().slice(0, 45);
+                const prefix = flow.selectedIndexes.includes(index)
+                    ? ADMIN_RESERVE_FLOW_BUTTONS.selectedPrefix
+                    : ADMIN_RESERVE_FLOW_BUTTONS.togglePrefix;
+                return text === `${prefix}${index + 1}. ${name}`;
+            });
+            if (selectedButton === -1) {
+                await showAdminReservePeople(chatId, user, flow);
+                return;
+            }
+            if (flow.selectedIndexes.includes(selectedButton)) {
+                flow.selectedIndexes = flow.selectedIndexes.filter((index) => index !== selectedButton);
+            } else {
+                flow.selectedIndexes.push(selectedButton);
+            }
+            await showAdminReservePeople(chatId, user, flow);
+            return;
+        }
+
+        if (flow.step === 'confirm') {
+            if (text === ADMIN_RESERVE_FLOW_BUTTONS.backToPeople) {
+                flow.step = 'people';
+                await showAdminReservePeople(chatId, user, flow);
+                return;
+            }
+            if (text !== ADMIN_RESERVE_FLOW_BUTTONS.confirmYes) {
+                await bot.sendMessage(chatId, 'Підтвердіть додавання або скасуйте дію.', {
+                    reply_markup: {
+                        keyboard: [
+                            [{ text: ADMIN_RESERVE_FLOW_BUTTONS.confirmYes }],
+                            [{ text: ADMIN_RESERVE_FLOW_BUTTONS.backToPeople }],
+                            [{ text: ADMIN_RESERVE_FLOW_BUTTONS.cancel }]
+                        ],
+                        resize_keyboard: true
+                    }
+                });
+                return;
+            }
+
+            const event = getAllEvents().find((item) => String(item.id) === flow.eventId);
+            if (!event) {
+                clearAdminReserveFlow(user);
+                await bot.sendMessage(chatId, '❌ Захід більше не знайдено. Оберіть його заново.', {
+                    reply_markup: getAdminReserveMainMenuMarkup(chatId)
+                });
+                return;
+            }
+
+            const promotedNames = [];
+            const failedNames = [];
+            let operationError = null;
+            for (const index of flow.selectedIndexes) {
+                const person = flow.registrants[index];
+                if (!person) continue;
+                try {
+                    const result = await scheduleSheetUtils.promoteReserveRegistrantToRegistration(event, person);
+                    if (result.status === 'promoted') {
+                        promotedNames.push(person.name || 'Без імені');
+                    } else if (result.status === 'no-seats') {
+                        failedNames.push(`${person.name || 'Без імені'} — немає вільних місць`);
+                    } else if (result.status === 'not-in-reserve') {
+                        failedNames.push(`${person.name || 'Без імені'} — вже відсутня в резерві`);
+                    } else if (result.status === 'already-registered') {
+                        failedNames.push(`${person.name || 'Без імені'} — вже зареєстрована`);
+                    } else {
+                        failedNames.push(`${person.name || 'Без імені'} — ${result.status}`);
+                    }
+                } catch (error) {
+                    operationError = error;
+                    failedNames.push(`${person.name || 'Без імені'} — помилка Google Sheets`);
+                    console.error('❌ Не вдалося додати людину з резерву:', error && error.message ? error.message : error);
+                    break;
+                }
+            }
+
+            clearAdminReserveFlow(user);
+            const resultLines = [];
+            if (promotedNames.length > 0) {
+                resultLines.push(`✅ Додано (${promotedNames.length}):\n• ${promotedNames.join('\n• ')}`);
+            }
+            if (failedNames.length > 0) {
+                resultLines.push(`⚠️ Не додано:\n• ${failedNames.join('\n• ')}`);
+            }
+            if (operationError) {
+                resultLines.push('Перевірте таблицю перед повторною спробою: частина змін могла вже зберегтися.');
+            }
+            await bot.sendMessage(chatId, resultLines.join('\n\n') || 'Нічого не додано.', {
+                reply_markup: getAdminReserveMainMenuMarkup(chatId)
+            });
+        }
     }
 
     function buildViolenceHelpKeyboard(chatId) {
@@ -9263,6 +9542,25 @@ bot.on('message', async (msg) => {
     const trimmedText = String(text || '').trim();
     const commandText = trimmedText.startsWith('/') ? trimmedText : '';
     const isBeneficiarySummaryTrigger = trimmedText === '🧮' || trimmedText === '/summary';
+
+    const activeUserState = users[chatId];
+    if (activeUserState && activeUserState.adminReserveFlow) {
+        if (commandText === '/start') {
+            clearAdminReserveFlow(activeUserState);
+        } else if (msg.chat.type !== 'private' || !isAdminUserId(chatId)) {
+            clearAdminReserveFlow(activeUserState);
+            await bot.sendMessage(chatId, '⛔ Ця дія доступна лише адміністратору в особистому чаті.');
+            return;
+        } else {
+            await handleAdminReserveFlowMessage(chatId, activeUserState, trimmedText);
+            return;
+        }
+    }
+
+    if (matchesCommand(trimmedText, MAIN_MENU_BUTTONS.adminReserve, 'Додати з резерву')) {
+        await startAdminReserveFlow(chatId, msg.chat.type);
+        return;
+    }
 
     if (isBeneficiarySummaryTrigger) {
         deleteExpiredBeneficiarySummaryStorage(new Date());

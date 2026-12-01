@@ -1384,6 +1384,22 @@ async function removeRegistrantFromReserve(event, registrantProfile) {
     return true;
 }
 
+async function getReserveRegistrantsForEvent(event) {
+    if (!event || !state.sheetsClient || !config.SPREADSHEET_ID) {
+        return { status: 'no-client', registrants: [] };
+    }
+
+    const match = await findScheduleRowForEvent(event);
+    if (!match) {
+        return { status: 'not-found', registrants: [] };
+    }
+
+    return {
+        status: 'ok',
+        registrants: await getEffectiveReserveRegistrants(match.scheduleSheet, match.rowIndex)
+    };
+}
+
 async function promoteFirstReserveRegistrantToRegistrationUnlocked(event, options = {}) {
     if (!event || !state.sheetsClient || !config.SPREADSHEET_ID) {
         return false;
@@ -1539,7 +1555,7 @@ async function promoteFirstReserveRegistrantToRegistration(event, options = {}) 
     return withRegistrationLock(event && event.id, () => promoteFirstReserveRegistrantToRegistrationUnlocked(event, options));
 }
 
-async function promoteManualReserveRegistrantToRegistrationUnlocked(event, registrant) {
+async function promoteManualReserveRegistrantToRegistrationUnlocked(event, registrant, options = {}) {
     if (!event || !registrant || !state.sheetsClient || !config.SPREADSHEET_ID) {
         return { status: 'no-client' };
     }
@@ -1578,7 +1594,11 @@ async function promoteManualReserveRegistrantToRegistrationUnlocked(event, regis
     };
     const isSameRegistrant = (candidate) => areSameRegistrants(candidate, registrant);
 
-    if (!registeredSections.registered.some(isSameRegistrant)) {
+    const isAlreadyRegistered = registeredSections.registered.some(isSameRegistrant);
+    if (options.allowUnregistered && isAlreadyRegistered) {
+        return { status: 'already-registered' };
+    }
+    if (!options.allowUnregistered && !isAlreadyRegistered) {
         return { status: 'not-registered' };
     }
 
@@ -1599,7 +1619,9 @@ async function promoteManualReserveRegistrantToRegistrationUnlocked(event, regis
     const nextRemainingSeats = remainingSeats - 1;
     const nextRegistrations = registeredCount + 1;
     const nextRegisteredNote = buildScheduleNoteText({
-        registered: registeredSections.registered,
+        registered: isAlreadyRegistered
+            ? registeredSections.registered
+            : [...registeredSections.registered, registrant],
         reserve: remainingReserve,
         registrationsCount: nextRegistrations,
         eventId: event.id
@@ -1675,6 +1697,25 @@ async function promoteManualReserveRegistrantToRegistration(event, registrant) {
     ));
 }
 
+async function promoteReserveRegistrantToRegistration(event, registrant) {
+    const result = await withRegistrationLock(event && event.id, () => (
+        promoteManualReserveRegistrantToRegistrationUnlocked(event, registrant, { allowUnregistered: true })
+    ));
+
+    if (result.status === 'promoted' && state.bot && typeof state.bot.sendMessage === 'function') {
+        const userId = String(result.promoted && result.promoted.userId || '').trim();
+        if (userId) {
+            try {
+                await state.bot.sendMessage(userId, 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!');
+            } catch (notifyError) {
+                logger.warn('Failed to notify manually promoted reserve user', userId, notifyError && notifyError.message ? notifyError.message : notifyError);
+            }
+        }
+    }
+
+    return result;
+}
+
 async function incrementSheetRegistration(event, fallbackRegistrant) {
     return withRegistrationLock(event && event.id, () => incrementSheetRegistrationUnlocked(event, fallbackRegistrant));
 }
@@ -1686,10 +1727,12 @@ module.exports = {
     decrementSheetRegistration,
     extractScheduleNoteEventId,
     findScheduleRowForEvent,
+    getReserveRegistrantsForEvent,
     incrementSheetRegistration,
     isRegistrantAlreadyInEventNote,
     parseScheduleNoteSections,
     promoteManualReserveRegistrantToRegistration,
+    promoteReserveRegistrantToRegistration,
     promoteFirstReserveRegistrantToRegistration,
     promoteReserveRegistrantsIfNeeded,
     reconcileBirthYearRegistrationLists,

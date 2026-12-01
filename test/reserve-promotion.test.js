@@ -237,6 +237,78 @@ test('manual promotion leaves the sheet unchanged when no seats are available', 
   });
 });
 
+test('admin-selected reserve promotion adds the selected person and updates both notes and counts', async () => {
+  const registered = [makeRegistered('Registered 1', '380111111111', '1')];
+  const reservists = makeReserveQueue(2);
+  const selected = reservists[1];
+
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered, reservists }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteReserveRegistrantToRegistration(event, selected);
+
+    assert.equal(result.status, 'promoted');
+    assert.equal(result.promoted.userId, selected.userId);
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 2);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.registered, /Reserve 2/);
+    assert.match(notes.reserve, /Reserve 1/);
+    assert.doesNotMatch(notes.reserve, /Reserve 2/);
+  });
+});
+
+test('admin-selected reserve promotion rejects stale selections and preserves sheet state', async () => {
+  const registered = [makeRegistered('Registered 1', '380111111111', '1')];
+  const reservists = makeReserveQueue(1);
+  const staleSelection = makeReserveQueue(2)[1];
+
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered, reservists }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteReserveRegistrantToRegistration(event, staleSelection);
+
+    assert.equal(result.status, 'not-in-reserve');
+    assert.equal(values.remaining, 1);
+    assert.equal(values.registrations, 1);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.reserve, /Reserve 1/);
+    assert.doesNotMatch(notes.registered, /Reserve 2/);
+  });
+});
+
+test('admin-selected reserve promotion leaves the reserve untouched when the event is full', async () => {
+  const registered = [makeRegistered('Registered 1', '380111111111', '1')];
+  const reservists = makeReserveQueue(1);
+
+  await withScheduleSheet({ remaining: 0, registrations: 1, registered, reservists }, async ({ event, values, notes }) => {
+    const result = await schedule.promoteReserveRegistrantToRegistration(event, reservists[0]);
+
+    assert.equal(result.status, 'no-seats');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 1);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.reserve, /Reserve 1/);
+    assert.doesNotMatch(notes.registered, /Reserve 1/);
+  });
+});
+
+test('admin reserve lookup reads legacy reserve entries from the registration note', async () => {
+  const person = makeRegistered('Legacy Reserve', '380501112233', '50');
+
+  await withScheduleSheet({
+    remaining: 1,
+    registrations: 1,
+    registered: [],
+    registeredReserve: [person],
+    reservists: []
+  }, async ({ event, notes }) => {
+    notes.reserve = '';
+    const result = await schedule.getReserveRegistrantsForEvent(event);
+
+    assert.equal(result.status, 'ok');
+    assert.equal(result.registrants.length, 1);
+    assert.equal(result.registrants[0].name, person.name);
+    assert.equal(result.registrants[0].phone, person.phone);
+  });
+});
+
 test('an unregistration-created seat promotes the first reservist', async () => {
   const registered = [makeRegistered('Registered 1', '380111111111', '1')];
   const reservists = makeReserveQueue(3);
