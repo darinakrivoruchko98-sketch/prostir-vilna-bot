@@ -4565,8 +4565,11 @@ async function isRegistrantAlreadyInEventNote(event, registrantProfile) {
     return registrants.some((item) => isSameRegistrant(item, normalizedName, normalizedPhone));
 }
 
-async function getScheduleCellNote(scheduleSheet, rowIndex, columnLetter = 'E') {
+async function getScheduleCellNote(scheduleSheet, rowIndex, columnLetter = 'E', options = {}) {
     if (!scheduleSheet || rowIndex < 0 || !SPREADSHEET_ID || !sheetsClient) {
+        if (options.throwOnError) {
+            throw new Error('Cannot read schedule note: missing sheet, row, spreadsheet, or Sheets client');
+        }
         return '';
     }
 
@@ -4588,6 +4591,7 @@ async function getScheduleCellNote(scheduleSheet, rowIndex, columnLetter = 'E') 
         return String(note || '');
     } catch (error) {
         console.error(`❌ Помилка читання нотатки з ${scheduleSheet}!${columnLetter}${rowIndex + 1}:`, error && error.message ? error.message : error);
+        if (options.throwOnError) throw error;
         return '';
     }
 }
@@ -5813,9 +5817,28 @@ async function restoreRegistrationNotesToSheet() {
         const sheetId = await getSheetIdByTitle(SPREADSHEET_ID, match.scheduleSheet);
         if (sheetId === null || typeof sheetId === 'undefined') { failed++; continue; }
 
-        const noteText = buildRegistrantsNoteFromList(registrants.length, registrants);
-
         try {
+            const existingNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'E', { throwOnError: true });
+            const sections = parseScheduleNoteSections(existingNote);
+            const mergedRegistrants = sections.registered.slice();
+
+            for (const registrant of registrants) {
+                const nameKey = normalizeRegistrantName(registrant.name);
+                const phoneKey = normalizeRegistrantPhone(registrant.phone);
+                const userId = normalizeRegistrantUserId(registrant.userId);
+                if (!mergedRegistrants.some((item) => isSameRegistrant(item, nameKey, phoneKey, userId))) {
+                    mergedRegistrants.push(registrant);
+                }
+            }
+
+            const noteText = buildRegistrantsNoteFromList(
+                mergedRegistrants.length,
+                mergedRegistrants,
+                extractScheduleNoteEventId(existingNote) || evObj.id,
+                sections.reserve
+            );
+            if (String(existingNote || '').trim() === noteText.trim()) continue;
+
             await sheetsClient.spreadsheets.batchUpdate({
                 spreadsheetId: SPREADSHEET_ID,
                 requestBody: {
@@ -13092,36 +13115,50 @@ bot.on('message', async (msg) => {
             return;
         }
         if (selectedEvent) {
-            const seatsLeft = await getSeatsLeft(selectedEvent.id);
+            try {
+                const seatsLeft = await getSeatsLeft(selectedEvent.id);
 
-            if (seatsLeft <= 0) {
-                user.pendingReserveEventId = selectedEvent.id;
-                user.pendingReserveEventName = selectedEvent.name;
-                await bot.sendMessage(chatId, `На жаль, на захід "${selectedEvent.name}" місць уже немає.\n\nМожна записатись у резерв.`, {
-                    reply_markup: {
-                        keyboard: [
-                            [{ text: AFISHA_ACTION_BUTTONS.reserve }],
-                            [{ text: NAVIGATION_BUTTONS.backToDays }],
-                            [{ text: NAVIGATION_BUTTONS.menu }]
-                        ],
-                        resize_keyboard: true
-                    }
-                });
-                return;
+                if (seatsLeft <= 0) {
+                    user.pendingReserveEventId = selectedEvent.id;
+                    user.pendingReserveEventName = selectedEvent.name;
+                    await bot.sendMessage(chatId, `На жаль, на захід "${selectedEvent.name}" місць уже немає.\n\nМожна записатись у резерв.`, {
+                        reply_markup: {
+                            keyboard: [
+                                [{ text: AFISHA_ACTION_BUTTONS.reserve }],
+                                [{ text: NAVIGATION_BUTTONS.backToDays }],
+                                [{ text: NAVIGATION_BUTTONS.menu }]
+                            ],
+                            resize_keyboard: true
+                        }
+                    });
+                    return;
+                }
+
+                user.afishaInstantMode = true;
+                user.selectedEventsList = [{
+                    id: selectedEvent.id,
+                    name: selectedEvent.name,
+                    date: selectedEvent.date
+                }];
+
+                user.currentSelectedEventName = selectedEvent.name;
+                user.currentSelectedEventId = selectedEvent.id;
+                delete user.pendingReserveEventId;
+                delete user.pendingReserveEventName;
+                await startSelectedEventsRegistration(chatId, user, { instantAfisha: true });
+            } catch (error) {
+                console.error(`❌ Не вдалося запустити реєстрацію на захід ${selectedEvent.id}:`, error && error.message ? error.message : error);
+                await bot.sendMessage(chatId,
+                    '⚠️ Не вдалося завершити обробку реєстрації через технічну помилку. Якщо підтвердження не надійшло, перевірте, будь ласка, статус запису перед повторною спробою або зверніться до @DarynaVilna.', {
+                        reply_markup: {
+                            keyboard: [
+                                [{ text: NAVIGATION_BUTTONS.backToDays }],
+                                [{ text: NAVIGATION_BUTTONS.menu }]
+                            ],
+                            resize_keyboard: true
+                        }
+                    });
             }
-
-            user.afishaInstantMode = true;
-            user.selectedEventsList = [{
-                id: selectedEvent.id,
-                name: selectedEvent.name,
-                date: selectedEvent.date
-            }];
-
-            user.currentSelectedEventName = selectedEvent.name;
-            user.currentSelectedEventId = selectedEvent.id;
-            delete user.pendingReserveEventId;
-            delete user.pendingReserveEventName;
-            await startSelectedEventsRegistration(chatId, user, { instantAfisha: true });
             return;
         }
     }

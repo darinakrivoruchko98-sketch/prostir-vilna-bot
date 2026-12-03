@@ -97,3 +97,18 @@ test('optional registration notifications cannot block the primary result messag
     assert.match(register, /if \(evObj && friendRecord\) \{\s*void notifyRegistrantAboutRegistration\(/);
     assert.match(reserve, /if \(friendRecord\) \{\s*void notifyRegistrantAboutRegistration\(/);
 });
+
+test('afisha event-selection errors are logged and surfaced to the user', () => {
+    const selectionStart = serverSource.indexOf("if (!isUnsubscribeFlowActive && user.context === 'afisha') {");
+    const selectionEnd = serverSource.indexOf(
+        "\n    if (!isUnsubscribeFlowActive && user.context === 'afisha' && text === AFISHA_ACTION_BUTTONS.reserve",
+        selectionStart
+    );
+    const selectionHandler = serverSource.slice(selectionStart, selectionEnd);
+
+    assert.ok(selectionStart >= 0);
+    assert.ok(selectionEnd > selectionStart);
+    assert.match(selectionHandler, /try \{[\s\S]*await startSelectedEventsRegistration\(chatId, user, \{ instantAfisha: true \}\);[\s\S]*catch \(error\)/);
+    assert.match(selectionHandler, /console\.error\([\s\S]*Не вдалося запустити реєстрацію/);
+    assert.match(selectionHandler, /await bot\.sendMessage\(chatId,[\s\S]*технічну помилку/);
+});
