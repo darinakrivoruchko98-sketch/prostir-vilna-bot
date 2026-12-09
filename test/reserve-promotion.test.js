@@ -60,6 +60,12 @@ async function withScheduleSheet({
           return { data: { sheets: [{ properties: { sheetId: 7, title: 'Розклад' } }] } };
         }
         const range = args && args.ranges && args.ranges[0] || '';
+        if (range === 'Розклад!E:F') {
+          return { data: { sheets: [{ data: [{ rowData: [{ values: [
+            { note: notes.registered },
+            { note: notes.reserve }
+          ] }] }] }] } };
+        }
         if (range === 'Розклад!E:E') {
           return { data: { sheets: [{ data: [{ rowData: [{ values: [{ note: notes.registered }] }] }] }] } };
         }
@@ -340,8 +346,9 @@ test('admin reserve lookup reads legacy reserve entries from the registration no
 test('admin reserve lookup trusts a unique event marker when the schedule title has changed', async () => {
   const person = makeReserveQueue(1)[0];
 
-  await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists: [person] }, async ({ event }) => {
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists: [person] }, async ({ event, notes }) => {
     event.name = 'Edited event title';
+    notes.registered = 'Зареєстровано: 0\n\nСписок порожній';
     const result = await schedule.getReserveRegistrantsForEvent(event);
 
     assert.equal(result.status, 'ok');

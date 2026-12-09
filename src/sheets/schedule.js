@@ -688,7 +688,7 @@ async function findScheduleRowByEventByNoteTag(event) {
         try {
             const resp = await retryRequest(() => state.sheetsClient.spreadsheets.get({
                 spreadsheetId: config.SPREADSHEET_ID,
-                ranges: [`${scheduleSheet}!E:E`],
+                ranges: [`${scheduleSheet}!E:F`],
                 includeGridData: true,
                 fields: 'sheets(data(rowData(values(note))))'
             }));
@@ -704,11 +704,12 @@ async function findScheduleRowByEventByNoteTag(event) {
                 : [];
 
             for (const [rowIndex, rowDataRow] of noteRows.entries()) {
-                const cell = rowDataRow && rowDataRow.values && rowDataRow.values[0];
-                const note = cell && typeof cell.note === 'string' ? cell.note : '';
-                if (!note) continue;
-                const noteEventId = extractScheduleNoteEventId(note);
-                if (noteEventId && noteEventId === event.id) {
+                const cells = rowDataRow && Array.isArray(rowDataRow.values) ? rowDataRow.values : [];
+                const hasMatchingEventId = cells.some((cell) => {
+                    const note = cell && typeof cell.note === 'string' ? cell.note : '';
+                    return extractScheduleNoteEventId(note) === event.id;
+                });
+                if (hasMatchingEventId) {
                     matches.push({ scheduleSheet, rowIndex });
                 }
             }
