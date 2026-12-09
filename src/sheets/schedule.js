@@ -2,6 +2,7 @@ const state = require('../state');
 const config = require('../config');
 const { parseEventFromRow } = require('../events/parser');
 const { normalizeTitle } = require('../utils/text');
+const { formatSheetDate, formatSheetTime } = require('../utils/date');
 const logger = require('../utils/logging');
 const { invalidateCache } = require('./cache');
 const { parseBirthYear, isBirthYearEligibleForMainList } = require('../utils/birth-registration-rule');
@@ -87,7 +88,7 @@ async function undoLastAction(actorId) {
                                 const parsedEvent = parseEventFromRow(rows[i], null).event;
                                 if (!parsedEvent) continue;
                                 const sameTitle = normalizeTitle(parsedEvent.name) === normalizeTitle(event.name);
-                                const sameMinute = Math.abs(parsedEvent.date.getTime() - event.date.getTime()) < 60 * 1000;
+                                const sameMinute = Math.abs(parsedEvent.date.getTime() - eventDate.getTime()) < 60 * 1000;
                                 if (sameTitle && sameMinute) return { scheduleSheet, rowIndex: i };
                             }
                         } catch (e) { continue; }
@@ -753,6 +754,10 @@ async function findScheduleRowForEvent(event) {
     if (byTag) return byTag;
 
     const matches = [];
+    const sameMinuteMatches = [];
+    const eventDate = event && event.date instanceof Date ? event.date : new Date(event && event.date);
+    if (Number.isNaN(eventDate.getTime())) return null;
+    const eventDateTimeSuffix = `_${formatSheetDate(eventDate)}_${formatSheetTime(eventDate)}`;
 
     for (const scheduleSheet of await getExistingScheduleSheets()) {
         try {
@@ -770,6 +775,9 @@ async function findScheduleRowForEvent(event) {
 
                 const sameTitle = normalizeTitle(parsedEvent.name) === normalizeTitle(event.name);
                 const sameMinute = Math.abs(parsedEvent.date.getTime() - event.date.getTime()) < 60 * 1000;
+                if (sameMinute) {
+                    sameMinuteMatches.push({ scheduleSheet, rowIndex: i });
+                }
                 if (sameTitle && sameMinute) {
                     matches.push({ scheduleSheet, rowIndex: i });
                 }
@@ -784,13 +792,30 @@ async function findScheduleRowForEvent(event) {
         }
     }
 
-    if (matches.length !== 1) {
+    let match;
+    if (matches.length === 1) {
+        [match] = matches;
+    } else if (matches.length === 0 && sameMinuteMatches.length === 1) {
+        const [candidate] = sameMinuteMatches;
+        const noteIds = await Promise.all(['E', 'F'].map((column) => (
+            getScheduleCellNote(candidate.scheduleSheet, candidate.rowIndex, column)
+                .then(extractScheduleNoteEventId)
+        )));
+        if (noteIds.some((noteId) => noteId.endsWith(eventDateTimeSuffix))) {
+            [match] = sameMinuteMatches;
+        }
+    }
+
+    if (!match) {
         logger.warn(`Cannot uniquely identify schedule row for event: ${event && event.id}`);
         return null;
     }
-    const match = matches[0];
-    const noteId = extractScheduleNoteEventId(await getScheduleCellNote(match.scheduleSheet, match.rowIndex));
-    if (noteId && noteId !== event.id) {
+    const noteIds = await Promise.all(['E', 'F'].map((column) => (
+        getScheduleCellNote(match.scheduleSheet, match.rowIndex, column)
+            .then(extractScheduleNoteEventId)
+    )));
+    const conflictingNoteIds = noteIds.filter((noteId) => noteId && noteId !== event.id);
+    if (conflictingNoteIds.some((noteId) => !noteId.endsWith(eventDateTimeSuffix))) {
         logger.warn(`Schedule row has a different event ID: ${event.id}`);
         return null;
     }

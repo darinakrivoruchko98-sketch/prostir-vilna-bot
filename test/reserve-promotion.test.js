@@ -356,6 +356,27 @@ test('admin reserve lookup trusts a unique event marker when the schedule title 
   });
 });
 
+test('reserve lookup accepts an old title in the event marker when date and time identify a unique row', async () => {
+  const person = makeReserveQueue(1)[0];
+
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists: [person] }, async ({ event, notes }) => {
+    event.name = 'Edited event title';
+    event.id = 'Edited_event_title_20.10.2026_18:00';
+    notes.registered = [
+      'Зареєстровано: 0',
+      '',
+      'Список порожній',
+      '',
+      `EVENT_ID:${fixtureEvent.id}`
+    ].join('\n');
+
+    const result = await schedule.getReserveRegistrantsForEvent(event);
+
+    assert.equal(result.status, 'ok');
+    assert.equal(result.registrants[0].userId, person.userId);
+  });
+});
+
 test('reserve lookup matches server events using Europe/Kyiv local date and time', async () => {
   const originalTimezone = process.env.TZ;
   process.env.TZ = 'Europe/Kyiv';
