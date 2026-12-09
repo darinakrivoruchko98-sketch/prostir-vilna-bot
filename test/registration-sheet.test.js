@@ -12,6 +12,11 @@ function testScheduleNoteFormatting() {
   });
   assert.match(overrideNote, /\[ВІКОВИЙ ВИНЯТОК\] Олена/);
   assert.equal(parseScheduleNoteSections(overrideNote).registered[0].ageOverride, true);
+  const noIdEntry = parseScheduleNoteSections(
+    'Зареєстровано: 1\n\n1. [ВІКОВИЙ ВИНЯТОК] Ніна | 380686562295 | 28.10.1961'
+  ).registered[0];
+  assert.equal(noIdEntry.phone, '380686562295');
+  assert.equal(noIdEntry.userId, '');
   const rebuilt = buildScheduleNoteText({ registered: sections.registered, reserve: sections.reserve, registrationsCount: 1, eventId: 'test-event' });
   assert.ok(rebuilt.includes('Зареєстровано: 1'));
   assert.ok(rebuilt.includes('EVENT_ID:test-event'));

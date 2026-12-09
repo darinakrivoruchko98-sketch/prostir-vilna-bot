@@ -256,14 +256,22 @@ function findSingleRegistrantIndex(list, target) {
     const targetPhone = normalizeRegistrantPhone(target && target.phone);
 
     if (targetUserId) {
-        const idx = safeList.findIndex((item) => normalizeRegistrantUserId(item && item.userId) === targetUserId);
-        if (idx !== -1) return idx;
+        const matches = [];
+        safeList.forEach((item, index) => {
+            if (normalizeRegistrantUserId(item && item.userId) === targetUserId) matches.push(index);
+        });
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return -1;
     }
 
     if (targetName && targetPhone) {
-        const idx = safeList.findIndex((item) => normalizeRegistrantName(item && item.name) === targetName
-            && normalizeRegistrantPhone(item && item.phone) === targetPhone);
-        if (idx !== -1) return idx;
+        const matches = [];
+        safeList.forEach((item, index) => {
+            if (normalizeRegistrantName(item && item.name) === targetName
+                && normalizeRegistrantPhone(item && item.phone) === targetPhone) matches.push(index);
+        });
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return -1;
     }
 
     if (targetPhone) {
@@ -334,16 +342,33 @@ function parseScheduleNoteSections(noteText) {
         }
         if (/^Список порожній$/i.test(line)) continue;
 
-        const match = line.match(/^\s*\d+\.\s*(.*?)\s*(?:\||[—-])\s*(.*?)\s*$/);
-        if (!match) continue;
+        const numberedLine = line.match(/^\s*\d+\.\s*(.*?)\s*$/);
+        if (!numberedLine) continue;
 
-        const markedName = String(match[1] || '').trim();
+        const fields = String(numberedLine[1] || '').split('|').map((field) => field.trim());
+        let markedName = '';
+        let rawPhone = '';
+        let rawUserId = '';
+        if (fields.length > 1) {
+            [markedName, rawPhone] = fields;
+            const thirdField = String(fields[2] || '').trim();
+            const thirdFieldLooksLikeBirth = /^\d{1,2}[./-]\d{1,2}[./-]\d{4}$/.test(thirdField)
+                || /^\d{4}$/.test(thirdField);
+            if (fields.length > 3 || !thirdFieldLooksLikeBirth) {
+                rawUserId = thirdField;
+            }
+        } else {
+            const legacyMatch = String(numberedLine[1] || '').match(/^(.*?)\s*[—-]\s*(.*?)\s*$/);
+            if (!legacyMatch) continue;
+            [, markedName, rawPhone] = legacyMatch;
+        }
+
+        markedName = String(markedName || '').trim();
         const ageOverride = /^\[ВІКОВИЙ ВИНЯТОК\]\s*/i.test(markedName);
         const rawName = markedName.replace(/^\[ВІКОВИЙ ВИНЯТОК\]\s*/i, '').trim();
-        const rawPhone = String(match[2] || '').trim();
         const userMatch = rawName.match(/^user\s+(\d+)$/i);
         const entry = {
-            userId: userMatch ? String(userMatch[1] || '').trim() : '',
+            userId: rawUserId || (userMatch ? String(userMatch[1] || '').trim() : ''),
             name: userMatch ? '' : rawName,
             phone: /^без\s+номера$/i.test(rawPhone) ? '' : rawPhone,
             ageOverride
@@ -658,6 +683,7 @@ function parseRegistrantsFromNote(noteText) {
 async function findScheduleRowByEventByNoteTag(event) {
     if (!event || !event.id || !state.sheetsClient || !config.SPREADSHEET_ID) return null;
 
+    const matches = [];
     for (const scheduleSheet of await getExistingScheduleSheets()) {
         try {
             const resp = await retryRequest(() => state.sheetsClient.spreadsheets.get({
@@ -683,7 +709,7 @@ async function findScheduleRowByEventByNoteTag(event) {
                 if (!note) continue;
                 const noteEventId = extractScheduleNoteEventId(note);
                 if (noteEventId && noteEventId === event.id) {
-                    return { scheduleSheet, rowIndex };
+                    matches.push({ scheduleSheet, rowIndex });
                 }
             }
         } catch (e) {
@@ -695,11 +721,17 @@ async function findScheduleRowByEventByNoteTag(event) {
         }
     }
 
-    return null;
+    if (matches.length > 1) {
+        logger.warn(`Schedule note event ID is not unique: ${event.id}`);
+        return null;
+    }
+    return matches[0] || null;
 }
 
 async function findScheduleRowForEvent(event) {
     const byTag = await findScheduleRowByEventByNoteTag(event);
+    if (byTag) return byTag;
+
     const matches = [];
 
     for (const scheduleSheet of await getExistingScheduleSheets()) {
@@ -737,10 +769,6 @@ async function findScheduleRowForEvent(event) {
         return null;
     }
     const match = matches[0];
-    if (byTag && (byTag.scheduleSheet !== match.scheduleSheet || byTag.rowIndex !== match.rowIndex)) {
-        logger.warn(`Schedule note conflicts with event row: ${event.id}`);
-        return null;
-    }
     const noteId = extractScheduleNoteEventId(await getScheduleCellNote(match.scheduleSheet, match.rowIndex));
     if (noteId && noteId !== event.id) {
         logger.warn(`Schedule row has a different event ID: ${event.id}`);
@@ -1066,21 +1094,13 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
     }
     let noteText = '';
     if (removeRegistrant) {
-        // remove matching registrant from existing note
         const sections = parseScheduleNoteSections(existingNote);
-        const parsed = sections.registered;
-        const remName = normalizeRegistrantName(removeRegistrant.name || '');
-        const remPhone = normalizeRegistrantPhone(removeRegistrant.phone || '');
-        const filtered = parsed.filter((it) => {
-            const itName = normalizeRegistrantName(it.name || '');
-            const itPhone = normalizeRegistrantPhone(it.phone || '');
-            const itUser = String(it.userId || '').trim();
-            const remUser = String(removeRegistrant.userId || '').trim();
-            if (remUser && itUser && remUser === itUser) return false;
-            if (remPhone && itPhone && remPhone === itPhone) return false;
-            if (remName && itName && remName === itName) return false;
-            return true;
-        });
+        const registrantIndex = findSingleRegistrantIndex(sections.registered, removeRegistrant);
+        if (registrantIndex === -1) {
+            logger.warn('Cannot uniquely identify registrant in schedule note; leaving it unchanged');
+            return;
+        }
+        const filtered = sections.registered.filter((_, index) => index !== registrantIndex);
 
         const safeCount = Number.isFinite(Number(registrationsCount)) ? Number(registrationsCount) : 0;
         const displayCount = filtered.length > 0 ? filtered.length : Math.max(safeCount, 0);
@@ -1282,19 +1302,17 @@ async function decrementSheetRegistration(event, registrantProfile) {
 
         const existingNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex);
         const sections = parseScheduleNoteSections(existingNote);
-        const filteredRegistered = (sections.registered || []).filter((item) => {
-            const itemName = normalizeRegistrantName(item.name || '');
-            const itemPhone = normalizeRegistrantPhone(item.phone || '');
-            const itemUser = String(item.userId || '').trim();
-            const targetName = normalizeRegistrantName(registrantProfile && registrantProfile.name ? registrantProfile.name : '');
-            const targetPhone = normalizeRegistrantPhone(registrantProfile && registrantProfile.phone ? registrantProfile.phone : '');
-            const targetUser = String((registrantProfile && registrantProfile.userId) || '').trim();
-
-            if (targetUser && itemUser && targetUser === itemUser) return false;
-            if (targetPhone && itemPhone && targetPhone === itemPhone) return false;
-            if (targetName && itemName && targetName === itemName) return false;
-            return true;
-        });
+        const registrantIndex = findSingleRegistrantIndex(sections.registered, registrantProfile);
+        if (registrantIndex === -1) {
+            logger.warn('Cannot uniquely identify registrant to remove; registration counts left unchanged', {
+                eventId: event.id,
+                name: registrantProfile && registrantProfile.name,
+                phone: registrantProfile && registrantProfile.phone,
+                userId: registrantProfile && registrantProfile.userId
+            });
+            return { status: 'not-found' };
+        }
+        const filteredRegistered = sections.registered.filter((_, index) => index !== registrantIndex);
 
         const noteText = buildScheduleNoteText({
             registered: filteredRegistered,

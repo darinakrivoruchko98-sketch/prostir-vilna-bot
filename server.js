@@ -4098,14 +4098,22 @@ function findSingleRegistrantIndex(list, target) {
     const targetPhone = normalizeRegistrantPhone(target && target.phone);
 
     if (targetUserId) {
-        const idx = safeList.findIndex((item) => normalizeRegistrantUserId(item && item.userId) === targetUserId);
-        if (idx !== -1) return idx;
+        const matches = [];
+        safeList.forEach((item, index) => {
+            if (normalizeRegistrantUserId(item && item.userId) === targetUserId) matches.push(index);
+        });
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return -1;
     }
 
     if (targetName && targetPhone) {
-        const idx = safeList.findIndex((item) => normalizeRegistrantName(item && item.name) === targetName
-            && normalizeRegistrantPhone(item && item.phone) === targetPhone);
-        if (idx !== -1) return idx;
+        const matches = [];
+        safeList.forEach((item, index) => {
+            if (normalizeRegistrantName(item && item.name) === targetName
+                && normalizeRegistrantPhone(item && item.phone) === targetPhone) matches.push(index);
+        });
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) return -1;
     }
 
     if (targetPhone) {
@@ -5193,18 +5201,14 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
         const removeName = String((removeRegistrant && removeRegistrant.name) || '').trim();
         const removePhone = String((removeRegistrant && removeRegistrant.phone) || '').trim();
         const removeUserId = String((removeRegistrant && removeRegistrant.userId) || '').trim();
-        if (removeName || removePhone || removeUserId) {
-            const idx = findSingleRegistrantIndex(registrants, { name: removeName, phone: removePhone, userId: removeUserId });
-            if (idx !== -1) {
-                registrants.splice(idx, 1);
-            } else {
-                console.warn('[registration-note] cannot uniquely identify registrant to remove; note left unchanged to avoid deleting the wrong person', {
-                    name: removeName,
-                    phone: removePhone,
-                    userId: removeUserId
-                });
-            }
+        if (!(removeName || removePhone || removeUserId)) {
+            throw new Error('[registration-note] cannot identify registrant to remove; cancellation was not applied');
         }
+        const idx = findSingleRegistrantIndex(registrants, { name: removeName, phone: removePhone, userId: removeUserId });
+        if (idx === -1) {
+            throw new Error('[registration-note] cannot uniquely identify registrant to remove; cancellation was not applied');
+        }
+        registrants.splice(idx, 1);
     } else if (fallbackRegistrant) {
         const candidateName = String((fallbackRegistrant && fallbackRegistrant.name) || '').trim();
         const candidatePhone = String((fallbackRegistrant && fallbackRegistrant.phone) || '').trim();
@@ -7471,24 +7475,7 @@ async function unregisterFromEventUnlocked(chatId, eventId) {
         console.log(`📝 Користувач ${chatId} відписаний від "${registration.eventName}" (місць +1)`);
     }
 
-    const targetPhoneKey = normalizeRegistrantPhone(registration && registration.registrantPhone);
-    const targetNameKey = normalizeRegistrantName(registration && registration.registrantName);
-    const canMatchByIdentity = Boolean(targetPhoneKey || targetNameKey);
-    let removedFallbackByIndex = false;
-    userEventRegistrations[chatId] = userEventRegistrations[chatId].filter((entry, index) => {
-        if (!entry || entry.eventId !== eventId) return true;
-        if (!canMatchByIdentity) {
-            if (!removedFallbackByIndex && index === regIndex) {
-                removedFallbackByIndex = true;
-                return false;
-            }
-            return true;
-        }
-        const entryPhoneKey = normalizeRegistrantPhone(entry.registrantPhone);
-        const entryNameKey = normalizeRegistrantName(entry.registrantName);
-        return !((targetPhoneKey && entryPhoneKey && targetPhoneKey === entryPhoneKey)
-            || (targetNameKey && entryNameKey && targetNameKey === entryNameKey));
-    });
+    userEventRegistrations[chatId].splice(regIndex, 1);
     removeFeedbackCandidate(chatId, registration.eventDate, registration.eventName);
     setAttendanceStatus(chatId, registration.eventDate, eventId, 'not-attended');
     if (userEventRegistrations[chatId].length === 0) delete userEventRegistrations[chatId];

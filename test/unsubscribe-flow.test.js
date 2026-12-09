@@ -267,3 +267,37 @@ test('reserve promotion does not increment registrations a second time after the
     assert.match(scheduleLoad, /const availableSeats = await getSeatsLeft\(event\.id\)/);
     assert.match(scheduleLoad, /promoteReserveRegistrantsForAvailableSeats\(event, availableSeats\)/);
 });
+
+
+test('unregistering one matching entry preserves other entries with the same name and phone', async () => {
+    const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
+    const start = source.indexOf('async function unregisterFromEventUnlocked(');
+    const end = source.indexOf('async function unregisterFromReserveUnlocked(', start);
+    assert.ok(start !== -1 && end !== -1);
+
+    const registrations = [
+        { eventId: 'event-1', eventName: 'Test Event', registrantName: 'Alice', registrantPhone: '380123' },
+        { eventId: 'event-1', eventName: 'Test Event', registrantName: 'Alice', registrantPhone: '380123' }
+    ];
+    const context = {
+        userEventRegistrations: { '42': registrations },
+        events: [{ id: 'event-1', registrations: 2 }],
+        users: {},
+        resolveRegistrantProfile: async () => ({}),
+        decrementSheetRegistrationUnlocked: async () => {},
+        promoteReserveRegistrantsForAvailableSeatsUnlocked: async () => {},
+        removeFeedbackCandidate() {},
+        setAttendanceStatus() {},
+        saveReminderStateToDisk() {},
+        console: { log() {} }
+    };
+    const unregister = new Function(
+        ...Object.keys(context),
+        `${source.slice(start, end)}; return unregisterFromEventUnlocked;`
+    )(...Object.values(context));
+
+    const result = await unregister('42', 'event-1');
+
+    assert.equal(result.status, 'ok');
+    assert.equal(context.userEventRegistrations['42'].length, 1);
+});

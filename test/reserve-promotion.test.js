@@ -216,6 +216,34 @@ test('one marked entry in the registered note updates counts and removes the per
   });
 });
 
+test('manual promotion parses phone, user ID, and birth from a marked multi-field note', async () => {
+  const person = makeRegistered('Олена', '380501112233', '50');
+  const markedPerson = { ...person, ageOverride: true };
+
+  await withScheduleSheet({
+    remaining: 1,
+    registrations: 1,
+    registered: [markedPerson],
+    reservists: [person]
+  }, async ({ event, values, notes }) => {
+    notes.registered = [
+      'Зареєстровано: 1',
+      '',
+      `1. [ВІКОВИЙ ВИНЯТОК] ${person.name} | ${person.phone} | ${person.userId} | ${person.birth}`,
+      '',
+      `EVENT_ID:${fixtureEvent.id}`
+    ].join('\n');
+
+    const result = await schedule.promoteManualReserveRegistrantToRegistration(event, markedPerson);
+
+    assert.equal(result.status, 'promoted');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 2);
+    assert.equal(values.reserveCount, 0);
+    assert.doesNotMatch(notes.reserve, /Олена/);
+  });
+});
+
 test('manual promotion leaves the sheet unchanged when no seats are available', async () => {
   const person = makeRegistered('Олена', '380501112233', '50');
   const markedPerson = { ...person, ageOverride: true };
@@ -306,6 +334,18 @@ test('admin reserve lookup reads legacy reserve entries from the registration no
     assert.equal(result.registrants.length, 1);
     assert.equal(result.registrants[0].name, person.name);
     assert.equal(result.registrants[0].phone, person.phone);
+  });
+});
+
+test('admin reserve lookup trusts a unique event marker when the schedule title has changed', async () => {
+  const person = makeReserveQueue(1)[0];
+
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists: [person] }, async ({ event }) => {
+    event.name = 'Edited event title';
+    const result = await schedule.getReserveRegistrantsForEvent(event);
+
+    assert.equal(result.status, 'ok');
+    assert.equal(result.registrants[0].userId, person.userId);
   });
 });
 
@@ -522,5 +562,39 @@ test('regression: unsubscribing adds one free seat and triggers reserve promotio
     assert.match(notes.registered, /Reserve 1/);
     assert.doesNotMatch(notes.registered, /Registered 1\b/);
     assert.match(notes.reserve, /Резерв: 2/);
+  });
+});
+
+test('unsubscribing removes only the matching registrant when names are shared', async () => {
+  const registered = [
+    makeRegistered('Олена', '380501112233', '1'),
+    makeRegistered('Олена', '380501112244', '2')
+  ];
+
+  await withScheduleSheet({ remaining: 0, registrations: 2, registered, reservists: [] }, async ({ event, values, notes }) => {
+    const result = await schedule.decrementSheetRegistration(event, registered[0]);
+
+    assert.equal(result.status, 'ok');
+    assert.equal(values.remaining, 1);
+    assert.equal(values.registrations, 1);
+    assert.match(notes.registered, /380501112244/);
+    assert.doesNotMatch(notes.registered, /380501112233/);
+  });
+});
+
+test('unsubscribing does not change counts when the registrant cannot be identified', async () => {
+  const registered = [makeRegistered('Олена', '380501112233', '1')];
+
+  await withScheduleSheet({ remaining: 0, registrations: 1, registered, reservists: [] }, async ({ event, values, batchRequests }) => {
+    const result = await schedule.decrementSheetRegistration(event, {
+      name: 'Інша людина',
+      phone: '380501119999',
+      userId: '999'
+    });
+
+    assert.equal(result.status, 'not-found');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 1);
+    assert.equal(batchRequests.length, 0);
   });
 });
