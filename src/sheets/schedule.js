@@ -224,6 +224,9 @@ function normalizeRegistrantUserId(value) {
 }
 
 function formatRegistrantLine(item, index) {
+    if (item && item.raw) {
+        return `${index + 1}. ${String(item.raw).trim()}`;
+    }
     const name = item.name || `user ${item.userId}`;
     const phone = item.phone || 'без номера';
     const ageOverride = item.ageOverride === true ? '[ВІКОВИЙ ВИНЯТОК] ' : '';
@@ -302,10 +305,11 @@ function sanitizeAndDedupeRegistrants(list) {
             userId: String((raw && raw.userId) || '').trim(),
             name: String((raw && raw.name) || '').trim(),
             phone: String((raw && raw.phone) || '').trim(),
+            raw: String((raw && raw.raw) || '').trim(),
             ageOverride: raw && raw.ageOverride === true
         };
 
-        if (!(item.userId || item.name || item.phone)) continue;
+        if (!(item.userId || item.name || item.phone || item.raw)) continue;
         if (isServiceLikeRegistrant(item)) continue;
 
         const key = registrantIdentityKey(item);
@@ -342,10 +346,13 @@ function parseScheduleNoteSections(noteText) {
         }
         if (/^Список порожній$/i.test(line)) continue;
 
-        const numberedLine = line.match(/^\s*\d+\.\s*(.*?)\s*$/);
-        if (!numberedLine) continue;
+        const numberedLine = line.match(/^\s*\d+[.)-]?\s*(.*?)\s*$/);
+        const cleanedLine = (numberedLine ? numberedLine[1] : line)
+            .replace(/^[-*•]\s*/, '')
+            .trim();
+        if (!cleanedLine) continue;
 
-        const fields = String(numberedLine[1] || '').split('|').map((field) => field.trim());
+        const fields = cleanedLine.split('|').map((field) => field.trim());
         let markedName = '';
         let rawPhone = '';
         let rawUserId = '';
@@ -358,9 +365,18 @@ function parseScheduleNoteSections(noteText) {
                 rawUserId = thirdField;
             }
         } else {
-            const legacyMatch = String(numberedLine[1] || '').match(/^(.*?)\s*[—-]\s*(.*?)\s*$/);
-            if (!legacyMatch) continue;
-            [, markedName, rawPhone] = legacyMatch;
+            const legacyMatch = cleanedLine.match(/^(.*?)\s+(?:—|–|-)\s+(.+?)\s*$/);
+            if (legacyMatch) {
+                [, markedName, rawPhone] = legacyMatch;
+            } else {
+                const phoneMatch = cleanedLine.match(/(\+?\d[\d\s()\-]{6,})$/);
+                if (phoneMatch) {
+                    rawPhone = String(phoneMatch[1] || '').trim();
+                    markedName = cleanedLine.slice(0, cleanedLine.length - rawPhone.length)
+                        .replace(/[,:;\-\s]+$/, '')
+                        .trim();
+                }
+            }
         }
 
         markedName = String(markedName || '').trim();
@@ -373,6 +389,9 @@ function parseScheduleNoteSections(noteText) {
             phone: /^без\s+номера$/i.test(rawPhone) ? '' : rawPhone,
             ageOverride
         };
+        if (!(entry.userId || entry.name || entry.phone)) {
+            entry.raw = cleanedLine;
+        }
 
         if (currentSection === 'reserve') {
             sections.reserve.push(entry);

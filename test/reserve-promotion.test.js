@@ -589,6 +589,27 @@ test('unsubscribing removes only the matching registrant when names are shared',
   });
 });
 
+test('reserve promotion preserves existing registrations written without a separator', async () => {
+  const reservist = makeReserveQueue(1)[0];
+
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists: [reservist] }, async ({ event, values, notes }) => {
+    notes.registered = [
+      'Зареєстровано: 1',
+      '',
+      '1. Existing legacy registrant',
+      '',
+      `EVENT_ID:${fixtureEvent.id}`
+    ].join('\n');
+
+    const result = await schedule.promoteReserveRegistrantToRegistration(event, reservist);
+
+    assert.equal(result.status, 'promoted');
+    assert.equal(values.registrations, 2);
+    assert.match(notes.registered, /Existing legacy registrant/);
+    assert.match(notes.registered, /Reserve 1/);
+  });
+});
+
 test('unsubscribing does not change counts when the registrant cannot be identified', async () => {
   const registered = [makeRegistered('Олена', '380501112233', '1')];
 
