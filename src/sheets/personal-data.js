@@ -66,10 +66,9 @@ function findExistingRowByIdentity(rows, values, matchByPhoneOrChatIdOnly = fals
 
         const usernameMatch = inputUsername && rowUsername && inputUsername === rowUsername;
         const phoneMatch = inputPhone && rowPhone && inputPhone === rowPhone;
-        const nameMatch = inputName && rowName && inputName === rowName;
         const chatIdMatch = inputChatId && rowChatId && inputChatId === rowChatId;
 
-        if (usernameMatch || phoneMatch || nameMatch || chatIdMatch) {
+        if (usernameMatch || phoneMatch || chatIdMatch) {
             return i + 1;
         }
     }

@@ -3769,7 +3769,6 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         throw new Error('Не вдалося однозначно визначити рядок заходу для скасування');
     }
 
-    const registrationsCount = Number.isFinite(event.registrations) ? event.registrations : 0;
     let remainingSeats = 0;
     let previousValues = ['', ''];
     let previousNote = '';
@@ -3783,6 +3782,8 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         // Колонка D = залишок вільних місць у таблиці (може бути змінена вручну), тому відписка додає +1 до неї,
         // а не перераховує її як місткість - реєстрації зі стану в пам'яті.
         remainingSeats = Math.max(0, parseInt(previousValues[0] || '0', 10) || 0) + 1;
+        const sheetRegistrationsCount = Math.max(0, (parseInt(previousValues[1] || '0', 10) || 0) - 1);
+        const registrationsCount = sheetRegistrationsCount;
         previousNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex);
         await sheetsClient.spreadsheets.values.update({
             spreadsheetId: SPREADSHEET_ID,
@@ -4229,14 +4230,17 @@ async function findScheduleRowByEvent(event) {
     console.log(`[registration] searching schedule row for event "${eventLabel}"`);
 
     const eventDate = event.date instanceof Date ? event.date : new Date(event.date);
-    if (Number.isNaN(eventDate.getTime()) || !event.name ||
-        event.id !== `${event.name.replace(/\s+/g, '_')}_${formatSheetDate(eventDate)}_${formatSheetTime(eventDate)}`) {
-        console.warn(`[registration] invalid event ID for "${eventLabel}"`);
+    if (Number.isNaN(eventDate.getTime()) || !event.name) {
+        console.warn(`[registration] invalid event date/name for "${eventLabel}"`);
         return null;
     }
     const scheduleIndex = await getCachedScheduleIndex();
     const markerMatch = await findScheduleRowByEventByNoteTag(event);
+    if (markerMatch) {
+        return markerMatch;
+    }
     const matches = [];
+    const sameMinuteMatches = [];
 
     for (const scheduleSheet of SCHEDULE_SHEET_CANDIDATES) {
         const rows = scheduleIndex.rowsBySheet.get(scheduleSheet) || [];
@@ -4253,6 +4257,9 @@ async function findScheduleRowByEvent(event) {
             const parsedEvent = parsed.event;
             const sameTitle = normalizeTitle(parsedEvent.name) === normalizeTitle(event.name);
             const sameTime = parsedEvent.date.getTime() === eventDate.getTime();
+            if (Math.abs(parsedEvent.date.getTime() - eventDate.getTime()) < 60 * 1000) {
+                sameMinuteMatches.push({ scheduleSheet, rowIndex });
+            }
             if (sameTitle && sameTime) {
                 matches.push({ scheduleSheet, rowIndex });
             }
@@ -4269,6 +4276,10 @@ async function findScheduleRowByEvent(event) {
             return null;
         }
         return match;
+    }
+
+    if (matches.length === 0 && sameMinuteMatches.length === 1) {
+        return sameMinuteMatches[0];
     }
 
     if (matches.length > 1) {
@@ -6422,10 +6433,9 @@ async function appendRegistrationRow(chatId, user, options = {}) {
 
             const usernameMatch = inputUsername && rowUsername && inputUsername === rowUsername;
             const phoneMatch = phonesMatch(inputPhone, rowPhone);
-            const nameMatch = inputName && rowName && inputName === rowName;
             const chatIdMatch = inputChatId && rowChatId && inputChatId === rowChatId;
 
-            if (usernameMatch || phoneMatch || nameMatch || chatIdMatch) {
+            if (usernameMatch || phoneMatch || chatIdMatch) {
                 return i + 1;
             }
         }
@@ -6483,7 +6493,7 @@ async function appendRegistrationRow(chatId, user, options = {}) {
             console.log(`Sheet Name: ${PERSONAL_DATA_SHEET_NAME}`);
             console.log(`Range: ${PERSONAL_DATA_SHEET_NAME}!A:M`);
             
-            const personalDataIndex = await getCachedPersonalDataIndex();
+            const personalDataIndex = await getCachedPersonalDataIndex(true);
             const rows = personalDataIndex.rows || [];
             const existingRowNumber = findExistingRowByIdentity(rows);
             const targetRow = existingRowNumber || findFirstFreeRow(rows);
@@ -9081,11 +9091,15 @@ async function processParsedEvents(parsedEvents) {
             addChatEntry(rawChatId, profile || {});
         }
 
+        for (const rawChatId of seenChatIds || []) {
+            addChatEntry(rawChatId, users[rawChatId] || knownUsers[rawChatId] || {});
+        }
+
         if (!sheetsClient || !PERSONAL_DATA_SPREADSHEET_ID) {
             return Array.from(entriesByKey.values());
         }
 
-        const rangesToTry = [`${PERSONAL_DATA_SHEET_NAME}!A:L`, 'A:L', `${PERSONAL_DATA_SHEET_NAME}!A:G`, 'A:G'];
+        const rangesToTry = [`${PERSONAL_DATA_SHEET_NAME}!A:M`, 'A:M', `${PERSONAL_DATA_SHEET_NAME}!A:L`, 'A:L', 'A:G'];
         for (const range of rangesToTry) {
             try {
                 const resp = await sheetsClient.spreadsheets.values.get({
@@ -9268,7 +9282,7 @@ async function processParsedEvents(parsedEvents) {
         }
 
         const targetsByKey = new Map();
-        const rangesToTry = [`${PERSONAL_DATA_SHEET_NAME}!A:L`, 'A:L', `${PERSONAL_DATA_SHEET_NAME}!A:G`, 'A:G'];
+        const rangesToTry = [`${PERSONAL_DATA_SHEET_NAME}!A:M`, 'A:M', `${PERSONAL_DATA_SHEET_NAME}!A:L`, 'A:L', 'A:G'];
 
         const addChatIdTarget = (rawId) => {
             const chatId = parsePositiveChatId(rawId);
@@ -9288,6 +9302,10 @@ async function processParsedEvents(parsedEvents) {
             }
         };
 
+        for (const chatId of inMemoryIndex.explicitChatIds || []) {
+            addChatIdTarget(chatId);
+        }
+
         for (const range of rangesToTry) {
             try {
                 const resp = await sheetsClient.spreadsheets.values.get({
@@ -9299,7 +9317,7 @@ async function processParsedEvents(parsedEvents) {
                 for (let i = 1; i < rows.length; i++) {
                     const row = rows[i] || [];
 
-                    const directChatId = parsePositiveChatId(row[11]) || parsePositiveChatId(row[10]) || parsePositiveChatId(row[6]);
+                    const directChatId = parsePositiveChatId(row[12]) || parsePositiveChatId(row[11]) || parsePositiveChatId(row[10]) || parsePositiveChatId(row[6]);
                     if (directChatId) {
                         addChatIdTarget(directChatId);
                         continue;
