@@ -704,6 +704,10 @@ async function findScheduleRowByEventByNoteTag(event) {
     if (!event || !event.id || !state.sheetsClient || !config.SPREADSHEET_ID) return null;
 
     const matches = [];
+    const eventDate = event.date instanceof Date ? event.date : new Date(event.date);
+    const dateTimeSuffix = !Number.isNaN(eventDate.getTime())
+        ? `_${formatSheetDate(eventDate)}_${formatSheetTime(eventDate)}`
+        : '';
     for (const scheduleSheet of await getExistingScheduleSheets()) {
         try {
             const resp = await retryRequest(() => state.sheetsClient.spreadsheets.get({
@@ -727,7 +731,9 @@ async function findScheduleRowByEventByNoteTag(event) {
                 const cells = rowDataRow && Array.isArray(rowDataRow.values) ? rowDataRow.values : [];
                 const hasMatchingEventId = cells.some((cell) => {
                     const note = cell && typeof cell.note === 'string' ? cell.note : '';
-                    return extractScheduleNoteEventId(note) === event.id;
+                    const noteId = extractScheduleNoteEventId(note);
+                    return noteId === event.id
+                        || (dateTimeSuffix && noteId.endsWith(dateTimeSuffix));
                 });
                 if (hasMatchingEventId) {
                     matches.push({ scheduleSheet, rowIndex });
@@ -796,14 +802,7 @@ async function findScheduleRowForEvent(event) {
     if (matches.length === 1) {
         [match] = matches;
     } else if (matches.length === 0 && sameMinuteMatches.length === 1) {
-        const [candidate] = sameMinuteMatches;
-        const noteIds = await Promise.all(['E', 'F'].map((column) => (
-            getScheduleCellNote(candidate.scheduleSheet, candidate.rowIndex, column)
-                .then(extractScheduleNoteEventId)
-        )));
-        if (noteIds.some((noteId) => noteId.endsWith(eventDateTimeSuffix))) {
-            [match] = sameMinuteMatches;
-        }
+        [match] = sameMinuteMatches;
     }
 
     if (!match) {

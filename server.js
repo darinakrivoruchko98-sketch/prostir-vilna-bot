@@ -4211,10 +4211,27 @@ async function findScheduleRowByEventByNoteTag(event) {
     }
 
     const scheduleIndex = await getCachedScheduleIndex();
+    const eventDate = event.date instanceof Date ? event.date : new Date(event.date);
+    const dateTimeSuffix = !Number.isNaN(eventDate.getTime())
+        ? `_${formatSheetDate(eventDate)}_${formatSheetTime(eventDate)}`
+        : '';
     for (const scheduleSheet of SCHEDULE_SHEET_CANDIDATES) {
         const noteMap = scheduleIndex.noteEventIdsBySheet.get(scheduleSheet);
-        if (!noteMap || !noteMap.has(event.id)) continue;
-        return { scheduleSheet, rowIndex: noteMap.get(event.id) };
+        if (!noteMap) continue;
+        if (noteMap.has(event.id)) {
+            return { scheduleSheet, rowIndex: noteMap.get(event.id) };
+        }
+        if (dateTimeSuffix) {
+            const suffixMatches = [];
+            for (const [noteId, rowIndex] of noteMap.entries()) {
+                if (String(noteId || '').endsWith(dateTimeSuffix)) {
+                    suffixMatches.push({ scheduleSheet, rowIndex });
+                }
+            }
+            if (suffixMatches.length === 1) {
+                return suffixMatches[0];
+            }
+        }
     }
 
     return null;
