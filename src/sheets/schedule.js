@@ -759,6 +759,30 @@ async function findScheduleRowForEvent(event) {
     const byTag = await findScheduleRowByEventByNoteTag(event);
     if (byTag) return byTag;
 
+    const hintSheet = String(event && event.scheduleSheetName || '').trim();
+    const hintRowNumber = Number(event && event.scheduleRowNumber);
+    if (hintSheet && Number.isInteger(hintRowNumber) && hintRowNumber >= 1) {
+        try {
+            const hintResponse = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
+                spreadsheetId: config.SPREADSHEET_ID,
+                range: `${hintSheet}!A${hintRowNumber}:E${hintRowNumber}`
+            }));
+            const hintRow = (hintResponse.data.values || [])[0] || [];
+            const hintParsed = parseEventFromRow(hintRow, null).event;
+            if (hintParsed
+                && hintParsed.date instanceof Date
+                && event.date instanceof Date
+                && Math.abs(hintParsed.date.getTime() - event.date.getTime()) < 60 * 1000) {
+                return { scheduleSheet: hintSheet, rowIndex: hintRowNumber - 1 };
+            }
+        } catch (hintError) {
+            const hintMessage = hintError && hintError.message ? String(hintError.message).toLowerCase() : '';
+            if (!hintMessage.includes('unable to parse range') && !hintMessage.includes('not found')) {
+                logger.warn('Cannot validate schedule row hint', hintError && hintError.message ? hintError.message : hintError);
+            }
+        }
+    }
+
     const matches = [];
     const sameMinuteMatches = [];
     const eventDate = event && event.date instanceof Date ? event.date : new Date(event && event.date);

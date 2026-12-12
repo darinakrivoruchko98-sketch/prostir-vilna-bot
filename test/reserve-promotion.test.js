@@ -377,6 +377,21 @@ test('reserve lookup accepts an old title in the event marker when date and time
   });
 });
 
+test('reserve lookup uses the loaded row hint for the Beauty practical event', async () => {
+  const person = makeReserveQueue(1)[0];
+
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered: [], reservists: [person] }, async ({ event, notes }) => {
+    event.name = '💄Beauty-практикум «Секрети догляду»';
+    event.scheduleSheetName = 'Розклад';
+    event.scheduleRowNumber = 1;
+    notes.registered = 'Зареєстровано: 0\n\nСписок порожній';
+    const result = await schedule.getReserveRegistrantsForEvent(event);
+
+    assert.equal(result.status, 'ok');
+    assert.equal(result.registrants[0].userId, person.userId);
+  });
+});
+
 test('reserve lookup matches server events using Europe/Kyiv local date and time', async () => {
   const originalTimezone = process.env.TZ;
   process.env.TZ = 'Europe/Kyiv';
