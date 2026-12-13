@@ -33,6 +33,7 @@ const {
 const { appendStatisticsReportRow } = require('./src/utils/statistics-report');
 const { isAdminUserId } = require('./src/utils/admin-access');
 const { buildAgendaEventSummary } = require('./src/utils/event-display');
+const { findRegisteredEventsFromPersonalRows } = require('./src/utils/reminder-registration-restore');
 const scheduleSheetUtils = require('./src/sheets/schedule');
 const registrationSheetUtils = require('./src/sheets/registration');
 const {
@@ -4691,6 +4692,13 @@ async function getVerifiedReminderStatus(chatId, registration, event, noteIndex)
         return 'none';
     }
 
+    if (registration.manualRegistrationSheetStatus === 'registered') {
+        return 'confirmed';
+    }
+    if (registration.manualRegistrationSheetStatus === 'reserve') {
+        return 'reserve';
+    }
+
     const eventKey = getEventIdentityKey(event);
     if (!eventKey) {
         return 'none';
@@ -6707,19 +6715,71 @@ async function restoreUserRegistrationsFromSheet(chatId, user) {
 
             const registrants = parseRegistrantsFromNote(noteText);
             const inNote = registrants.some((item) => isExactRegistrantMatch(item, normalizedName, normalizedPhone));
-            if (!inNote) continue;
+            if (inNote) {
+                userEventRegistrations[chatId].push({
+                    eventId: event.id,
+                    eventName: event.name,
+                    eventDate: event.date,
+                    registrantName: profile.name,
+                    registrantPhone: profile.phone,
+                    reminded24h: false,
+                    reminded1h: false
+                });
+                existingIds.add(event.id);
+                restoredCount += 1;
+                continue;
+            }
 
-            userEventRegistrations[chatId].push({
+            const reserves = parseReserveRegistrantsFromNote(noteText);
+            const inReserve = reserves.some((item) => isExactRegistrantMatch(item, normalizedName, normalizedPhone));
+            if (!inReserve) continue;
+
+            if (!userEventReserveRegistrations[chatId]) {
+                userEventReserveRegistrations[chatId] = [];
+            }
+            userEventReserveRegistrations[chatId].push({
                 eventId: event.id,
                 eventName: event.name,
                 eventDate: event.date,
                 registrantName: profile.name,
-                registrantPhone: profile.phone,
-                reminded24h: false,
-                reminded1h: false
+                registrantPhone: profile.phone
             });
             existingIds.add(event.id);
             restoredCount += 1;
+        }
+
+        try {
+            const personalResponse = await sheetsClient.spreadsheets.values.get({
+                spreadsheetId: PERSONAL_DATA_SPREADSHEET_ID,
+                range: `${REGISTRATIONS_SHEET_NAME}!A:E`
+            });
+            const personalRows = personalResponse && personalResponse.data
+                ? personalResponse.data.values || []
+                : [];
+            const registeredEvents = findRegisteredEventsFromPersonalRows(
+                personalRows,
+                profile,
+                getAllEvents(),
+                new Date()
+            );
+
+            for (const event of registeredEvents) {
+                if (existingIds.has(event.id)) continue;
+                userEventRegistrations[chatId].push({
+                    eventId: event.id,
+                    eventName: event.name,
+                    eventDate: event.date,
+                    registrantName: profile.name,
+                    registrantPhone: profile.phone,
+                    manualRegistrationSheetStatus: 'registered',
+                    reminded24h: false,
+                    reminded1h: false
+                });
+                existingIds.add(event.id);
+                restoredCount += 1;
+            }
+        } catch (error) {
+            console.warn(`⚠️ Не вдалося відновити реєстрації нагадувань із листа для chatId=${chatId}:`, error && error.message ? error.message : error);
         }
 
         if (userEventRegistrations[chatId].length === 0) {
