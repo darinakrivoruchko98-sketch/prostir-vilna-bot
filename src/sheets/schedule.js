@@ -1154,12 +1154,7 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
     const sheetId = await getSheetIdByTitle(config.SPREADSHEET_ID, scheduleSheet);
     if (sheetId === null || sheetId === undefined) return;
 
-    let existingNote = '';
-    try {
-        existingNote = await getScheduleCellNote(scheduleSheet, rowIndex);
-    } catch (e) {
-        existingNote = '';
-    }
+    const existingNote = await getScheduleCellNote(scheduleSheet, rowIndex);
     let noteText = '';
     if (removeRegistrant) {
         const sections = parseScheduleNoteSections(existingNote);

@@ -3672,16 +3672,12 @@ async function incrementSheetRegistrationUnlocked(event, fallbackRegistrant) {
         rowIndex: match.rowIndex + 1
     });
 
-    let previousValues = ['', ''];
-    let previousNote = '';
-
     try {
         const previousResponse = await sheetsClient.spreadsheets.values.get({
             spreadsheetId: SPREADSHEET_ID,
             range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
         });
-        previousValues = (previousResponse.data.values || [])[0] || previousValues;
-        previousNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex);
+        const previousValues = (previousResponse.data.values || [])[0] || ['', ''];
 
         const currentRemaining = Number(previousValues[0] ?? 0) || 0;
         const currentRegistrations = Number(previousValues[1] ?? 0) || 0;
@@ -3750,7 +3746,6 @@ async function incrementSheetRegistrationUnlocked(event, fallbackRegistrant) {
             event.registrations = nextRegistrations;
         }
     } catch (error) {
-        await restoreScheduleRegistrationState(match, previousValues, previousNote);
         console.error(`[registration] failed to update Google Sheets for event "${eventLabel}"`, error && error.message ? error.message : error);
         throw error;
     }
@@ -3770,42 +3765,68 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         throw new Error('Не вдалося однозначно визначити рядок заходу для скасування');
     }
 
-    let remainingSeats = 0;
-    let previousValues = ['', ''];
-    let previousNote = '';
-
     try {
         const previousResponse = await sheetsClient.spreadsheets.values.get({
             spreadsheetId: SPREADSHEET_ID,
             range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
         });
-        previousValues = (previousResponse.data.values || [])[0] || previousValues;
+        const previousValues = (previousResponse.data.values || [])[0] || ['', ''];
         // Колонка D = залишок вільних місць у таблиці (може бути змінена вручну), тому відписка додає +1 до неї,
         // а не перераховує її як місткість - реєстрації зі стану в пам'яті.
-        remainingSeats = Math.max(0, parseInt(previousValues[0] || '0', 10) || 0) + 1;
+        const remainingSeats = Math.max(0, parseInt(previousValues[0] || '0', 10) || 0) + 1;
         const sheetRegistrationsCount = Math.max(0, (parseInt(previousValues[1] || '0', 10) || 0) - 1);
         const registrationsCount = sheetRegistrationsCount;
-        previousNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex);
-        await sheetsClient.spreadsheets.values.update({
-            spreadsheetId: SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`,
-            valueInputOption: 'RAW',
-            requestBody: {
-                values: [[remainingSeats, registrationsCount]]
-            }
-        });
-        await updateScheduleRegistrationNote({
+        const noteUpdate = await updateScheduleRegistrationNote({
             scheduleSheet: match.scheduleSheet,
             rowIndex: match.rowIndex,
             registrationsCount,
             removeRegistrant: registrantProfile,
-            eventId: event.id
+            eventId: event.id,
+            deferWrite: true
+        });
+        if (!noteUpdate || !noteUpdate.note || noteUpdate.sheetId === null || noteUpdate.sheetId === undefined) {
+            throw new Error('Не вдалося підготувати оновлення нотатки для скасування реєстрації');
+        }
+        await sheetsClient.spreadsheets.batchUpdate({
+            spreadsheetId: SPREADSHEET_ID,
+            requestBody: {
+                requests: [
+                    {
+                        updateCells: {
+                            range: {
+                                sheetId: noteUpdate.sheetId,
+                                startRowIndex: match.rowIndex,
+                                endRowIndex: match.rowIndex + 1,
+                                startColumnIndex: 3,
+                                endColumnIndex: 5
+                            },
+                            rows: [{ values: [
+                                { userEnteredValue: { numberValue: remainingSeats } },
+                                { userEnteredValue: { numberValue: registrationsCount } }
+                            ] }],
+                            fields: 'userEnteredValue'
+                        }
+                    },
+                    {
+                        repeatCell: {
+                            range: {
+                                sheetId: noteUpdate.sheetId,
+                                startRowIndex: match.rowIndex,
+                                endRowIndex: match.rowIndex + 1,
+                                startColumnIndex: 4,
+                                endColumnIndex: 5
+                            },
+                            cell: { note: noteUpdate.note },
+                            fields: 'note'
+                        }
+                    }
+                ]
+            }
         });
         // Індекс нотаток кешується на 60 с — без скидання sync повернув би щойно скасовану реєстрацію зі старої нотатки.
         invalidateCache('schedule-note-index');
         event.seats = remainingSeats + registrationsCount;
     } catch (error) {
-        await restoreScheduleRegistrationState(match, previousValues, previousNote);
         console.error('❌ Не вдалося атомарно оновити відписку у розкладі:', error && error.message ? error.message : error);
         throw error;
     }
@@ -3911,46 +3932,6 @@ async function fetchScheduleNoteRows(scheduleSheet, maxAgeMs = SHARED_SCHEDULE_N
         : [];
     sharedScheduleNoteRows.set(scheduleSheet, { noteRows, at: Date.now() });
     return noteRows;
-}
-
-async function restoreScheduleRegistrationState(match, previousValues, previousNote) {
-    if (!match || !stateHasSheetsClient()) return;
-
-    try {
-        await sheetsClient.spreadsheets.values.update({
-            spreadsheetId: SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`,
-            valueInputOption: 'RAW',
-            requestBody: { values: [[previousValues[0] || '', previousValues[1] || '']] }
-        });
-    } catch (restoreError) {
-        console.error('❌ Не вдалося відновити D/E після часткового запису:', restoreError && restoreError.message ? restoreError.message : restoreError);
-    }
-
-    try {
-        const sheetId = await getSheetIdByTitle(SPREADSHEET_ID, match.scheduleSheet);
-        if (sheetId === null || sheetId === undefined) return;
-        await sheetsClient.spreadsheets.batchUpdate({
-            spreadsheetId: SPREADSHEET_ID,
-            requestBody: {
-                requests: [{
-                    repeatCell: {
-                        range: {
-                            sheetId,
-                            startRowIndex: match.rowIndex,
-                            endRowIndex: match.rowIndex + 1,
-                            startColumnIndex: 4,
-                            endColumnIndex: 5
-                        },
-                        cell: { note: previousNote || '' },
-                        fields: 'note'
-                    }
-                }]
-            }
-        });
-    } catch (restoreError) {
-        console.error('❌ Не вдалося відновити нотатку після часткового запису:', restoreError && restoreError.message ? restoreError.message : restoreError);
-    }
 }
 
 async function restoreScheduleReserveState(match, previousCount, previousNote) {
@@ -5229,7 +5210,7 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
         throw new Error(`[registration-note] cannot resolve sheetId for ${scheduleSheet}`);
     }
 
-    const existingNote = await getScheduleCellNote(scheduleSheet, rowIndex);
+    const existingNote = await getScheduleCellNote(scheduleSheet, rowIndex, 'E', { throwOnError: true });
     const sections = parseScheduleNoteSections(existingNote);
     let registrants = sections.registered;
 
