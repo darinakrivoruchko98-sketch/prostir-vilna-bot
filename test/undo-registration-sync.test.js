@@ -45,8 +45,12 @@ test('register → undo → note entry removed → repeated sync does not restor
     getEventIdentityKey: () => 'key',
     parseScheduleNoteSections: (note) => ({
       registered: note && !note.includes('Зареєстровано: 0') ? [{ name: 'Іра', phone: '380501112233' }] : [],
-      reserve: []
+      reserve: [],
+      canceled: []
     }),
+    buildCanceledNoteFromList: (entries = []) => (
+      `Відписались: ${entries.length}\n\n${entries.map((item) => `${item.name} | ${item.phone}`).join('\n')}`
+    ),
     normalizeRegistrantPhone: (p) => String(p || '').replace(/\D/g, ''),
     normalizeRegistrantName: (name) => String(name || '').toLowerCase().trim(),
     normalizeRegistrantUserId: (id) => String(id || '').replace(/\D/g, ''),

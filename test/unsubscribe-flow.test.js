@@ -4,6 +4,18 @@ const state = require('../src/state');
 const config = require('../src/config');
 const { decrementSheetRegistration, incrementSheetRegistration } = require('../src/sheets/schedule');
 
+test('unregistered participants are written to the G cell note instead of G cell value', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const serverSource = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+    const scheduleSource = fs.readFileSync(path.join(__dirname, '..', 'src/sheets/schedule.js'), 'utf8');
+
+    assert.doesNotMatch(serverSource.slice(serverSource.indexOf('async function decrementSheetRegistrationUnlocked'), serverSource.indexOf('async function decrementSheetRegistration(')), /startColumnIndex:\s*6[\s\S]*?userEnteredValue:\s*\{\s*stringValue/);
+    assert.doesNotMatch(scheduleSource.slice(scheduleSource.indexOf('async function decrementSheetRegistration('), scheduleSource.indexOf('async function removeRegistrantFromReserve')), /startColumnIndex:\s*6[\s\S]*?userEnteredValue:\s*\{\s*stringValue/);
+    assert.match(serverSource, /cell:\s*\{\s*note:\s*nextCanceledNote\s*\}/);
+    assert.match(scheduleSource, /cell:\s*\{\s*note:\s*canceledNote\s*\}/);
+});
+
 test('decrementSheetRegistration removes a registrant from the schedule note and updates counts', async () => {
     const originalSheetsClient = state.sheetsClient;
     const originalSpreadsheetId = config.SPREADSHEET_ID;

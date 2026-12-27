@@ -3678,7 +3678,7 @@ async function incrementSheetRegistrationUnlocked(event, fallbackRegistrant) {
     try {
         const previousResponse = await sheetsClient.spreadsheets.values.get({
             spreadsheetId: SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:G${match.rowIndex + 1}`
+            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
         });
         const previousValues = (previousResponse.data.values || [])[0] || ['', '', '', ''];
 
@@ -3779,11 +3779,8 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         const remainingSeats = Math.max(0, parseInt(previousValues[0] || '0', 10) || 0) + 1;
         const sheetRegistrationsCount = Math.max(0, (parseInt(previousValues[1] || '0', 10) || 0) - 1);
         const registrationsCount = sheetRegistrationsCount;
-        const canceledResponse = await sheetsClient.spreadsheets.values.get({
-            spreadsheetId: SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!G${match.rowIndex + 1}:G${match.rowIndex + 1}`
-        });
-        const canceledList = String(((canceledResponse.data.values || [])[0] || [])[0] || '').trim();
+        const existingCanceledNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'G', { throwOnError: true });
+        const canceledSections = parseScheduleNoteSections(existingCanceledNote);
         const canceledName = [
             String(registrantProfile && registrantProfile.name || '').trim(),
             String(registrantProfile && registrantProfile.phone || '').trim(),
@@ -3792,11 +3789,18 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         if (!canceledName) {
             throw new Error('Не вдалося визначити учасника для списку відписаних');
         }
-        const canceledLines = canceledList
-            ? canceledList.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-            : [];
-        if (!canceledLines.includes(canceledName)) canceledLines.push(canceledName);
-        const nextCanceledList = canceledLines.join('\n');
+        const canceledEntries = Array.isArray(canceledSections.canceled) ? canceledSections.canceled.slice() : [];
+        const canceledEntry = {
+            name: String(registrantProfile && registrantProfile.name || '').trim(),
+            phone: String(registrantProfile && registrantProfile.phone || '').trim(),
+            userId: String(registrantProfile && registrantProfile.userId || '').trim()
+        };
+        const canceledKey = `${normalizeRegistrantName(canceledEntry.name)}|${normalizeRegistrantPhone(canceledEntry.phone)}|${normalizeRegistrantUserId(canceledEntry.userId)}`;
+        const alreadyCanceled = canceledEntries.some((item) => (
+            `${normalizeRegistrantName(item.name)}|${normalizeRegistrantPhone(item.phone)}|${normalizeRegistrantUserId(item.userId)}`
+        ) === canceledKey);
+        if (!alreadyCanceled) canceledEntries.push(canceledEntry);
+        const nextCanceledNote = buildCanceledNoteFromList(canceledEntries, event.id);
         const noteUpdate = await updateScheduleRegistrationNote({
             scheduleSheet: match.scheduleSheet,
             rowIndex: match.rowIndex,
@@ -3842,7 +3846,7 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
                         }
                     },
                     {
-                        updateCells: {
+                        repeatCell: {
                             range: {
                                 sheetId: noteUpdate.sheetId,
                                 startRowIndex: match.rowIndex,
@@ -3850,10 +3854,8 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
                                 startColumnIndex: 6,
                                 endColumnIndex: 7
                             },
-                            rows: [{ values: [
-                                { userEnteredValue: { stringValue: nextCanceledList } }
-                            ] }],
-                            fields: 'userEnteredValue'
+                            cell: { note: nextCanceledNote },
+                            fields: 'note'
                         }
                     }
                 ]
@@ -4866,6 +4868,15 @@ function buildReserveNoteFromList(reserveCount, reservists, eventId = '') {
     });
 
     const content = people.length === 0 ? header : `${header}\n\n${people.join('\n')}`;
+    return ensureScheduleNoteEventIdTag(content, eventId);
+}
+
+function buildCanceledNoteFromList(canceledEntries = [], eventId = '') {
+    const safeEntries = Array.isArray(canceledEntries) ? canceledEntries : [];
+    const people = safeEntries.map((item, index) => formatRegistrantNoteLine(item, index));
+    const content = people.length === 0
+        ? `Відписались: 0\n\nСписок порожній`
+        : `Відписались: ${safeEntries.length}\n\n${people.join('\n')}`;
     return ensureScheduleNoteEventIdTag(content, eventId);
 }
 

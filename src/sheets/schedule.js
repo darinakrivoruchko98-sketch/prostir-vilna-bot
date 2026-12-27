@@ -577,6 +577,15 @@ function buildReserveNoteFromList(reserveCount, reservists, eventId = '') {
     return ensureScheduleNoteEventIdTag(content, eventId);
 }
 
+function buildCanceledNoteFromList(canceledEntries = [], eventId = '') {
+    const safeEntries = sanitizeAndDedupeRegistrants(canceledEntries);
+    const people = safeEntries.map((item, index) => formatRegistrantLine(item, index));
+    const content = people.length === 0
+        ? `Відписались: 0\n\nСписок порожній`
+        : `Відписались: ${safeEntries.length}\n\n${people.join('\n')}`;
+    return ensureScheduleNoteEventIdTag(content, eventId);
+}
+
 async function updateSheetReserveCount(event) {
     if (!event || !state.sheetsClient || !config.SPREADSHEET_ID) {
         return;
@@ -1394,12 +1403,12 @@ async function decrementSheetRegistration(event, registrantProfile) {
             String(removedRegistrant && removedRegistrant.phone || '').trim(),
             String(removedRegistrant && removedRegistrant.userId || '').trim()
         ].join('|');
-        const alreadyCanceled = sections.canceled.some((item) => [
+        const alreadyInRegisteredCanceled = sections.canceled.some((item) => [
             String(item && item.name || '').trim(),
             String(item && item.phone || '').trim(),
             String(item && item.userId || '').trim()
         ].join('|') === canceledIdentity);
-        if (!alreadyCanceled) sections.canceled.push(removedRegistrant);
+        if (!alreadyInRegisteredCanceled) sections.canceled.push(removedRegistrant);
 
         const noteText = buildScheduleNoteText({
             registered: filteredRegistered,
@@ -1416,20 +1425,21 @@ async function decrementSheetRegistration(event, registrantProfile) {
             requestBody: { values: [[String(nextRemaining), String(nextRegistrations)]] }
         }));
 
-        const canceledResp = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
-            spreadsheetId: config.SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!G${match.rowIndex + 1}:G${match.rowIndex + 1}`
-        }));
-        const existingCanceled = String(((canceledResp.data && canceledResp.data.values || [])[0] || [])[0] || '').trim();
-        const canceledName = [
+        const existingCanceledNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'G');
+        const canceledSections = parseScheduleNoteSections(existingCanceledNote);
+        const canceledEntries = Array.isArray(canceledSections.canceled) ? canceledSections.canceled.slice() : [];
+        const canceledNoteIdentity = [
             String(removedRegistrant && removedRegistrant.name || '').trim(),
             String(removedRegistrant && removedRegistrant.phone || '').trim(),
             String(removedRegistrant && removedRegistrant.userId || '').trim()
-        ].filter(Boolean).join(' | ');
-        const canceledLines = existingCanceled
-            ? existingCanceled.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-            : [];
-        if (canceledName && !canceledLines.includes(canceledName)) canceledLines.push(canceledName);
+        ].join('|');
+        const alreadyInCanceledNote = canceledEntries.some((item) => [
+            String(item && item.name || '').trim(),
+            String(item && item.phone || '').trim(),
+            String(item && item.userId || '').trim()
+        ].join('|') === canceledNoteIdentity);
+        if (!alreadyInCanceledNote) canceledEntries.push(removedRegistrant);
+        const canceledNote = buildCanceledNoteFromList(canceledEntries, event.id);
         const sheetId = await getSheetIdByTitle(config.SPREADSHEET_ID, match.scheduleSheet);
         if (sheetId !== null && sheetId !== undefined) {
             await retryRequest(() => state.sheetsClient.spreadsheets.batchUpdate({
@@ -1450,7 +1460,7 @@ async function decrementSheetRegistration(event, registrantProfile) {
                             }
                         },
                         {
-                            updateCells: {
+                            repeatCell: {
                                 range: {
                                     sheetId,
                                     startRowIndex: match.rowIndex,
@@ -1458,8 +1468,8 @@ async function decrementSheetRegistration(event, registrantProfile) {
                                     startColumnIndex: 6,
                                     endColumnIndex: 7
                                 },
-                                rows: [{ values: [{ userEnteredValue: { stringValue: canceledLines.join('\n') } }] }],
-                                fields: 'userEnteredValue'
+                                cell: { note: canceledNote },
+                                fields: 'note'
                             }
                         }
                     ]
