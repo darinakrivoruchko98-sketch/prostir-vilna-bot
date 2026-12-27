@@ -4,33 +4,6 @@ const state = require('../src/state');
 const config = require('../src/config');
 const { decrementSheetRegistration, incrementSheetRegistration } = require('../src/sheets/schedule');
 
-test('unregistered participants are written to the G cell note instead of G cell value', () => {
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const serverSource = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-    const scheduleSource = fs.readFileSync(path.join(__dirname, '..', 'src/sheets/schedule.js'), 'utf8');
-
-    assert.doesNotMatch(serverSource.slice(serverSource.indexOf('async function decrementSheetRegistrationUnlocked'), serverSource.indexOf('async function decrementSheetRegistration(')), /startColumnIndex:\s*6[\s\S]*?userEnteredValue:\s*\{\s*stringValue/);
-    assert.doesNotMatch(scheduleSource.slice(scheduleSource.indexOf('async function decrementSheetRegistration('), scheduleSource.indexOf('async function removeRegistrantFromReserve')), /startColumnIndex:\s*6[\s\S]*?userEnteredValue:\s*\{\s*stringValue/);
-    assert.match(serverSource, /cell:\s*\{\s*note:\s*nextCanceledNote\s*\}/);
-    assert.match(scheduleSource, /cell:\s*\{\s*note:\s*canceledNote\s*\}/);
-});
-
-test('server cancellation updates D/E separately and verifies the written seat counts', () => {
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const serverSource = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-    const fn = serverSource.slice(
-        serverSource.indexOf('async function decrementSheetRegistrationUnlocked'),
-        serverSource.indexOf('async function decrementSheetRegistration(')
-    );
-
-    assert.match(fn, /spreadsheets\.values\.update/);
-    assert.match(fn, /range:\s*`\$\{match\.scheduleSheet\}!D\$\{match\.rowIndex \+ 1\}:E\$\{match\.rowIndex \+ 1\}`/);
-    assert.match(fn, /verifiedRemaining !== remainingSeats/);
-    assert.match(fn, /verifiedRegistrations !== registrationsCount/);
-});
-
 test('decrementSheetRegistration removes a registrant from the schedule note and updates counts', async () => {
     const originalSheetsClient = state.sheetsClient;
     const originalSpreadsheetId = config.SPREADSHEET_ID;
@@ -84,10 +57,16 @@ test('decrementSheetRegistration removes a registrant from the schedule note and
         );
 
         assert.equal(result && result.status, 'ok');
-        assert.equal(updates.length, 1);
-        assert.equal(updates[0].requestBody.values[0][0], '6');
-        assert.equal(updates[0].requestBody.values[0][1], '9');
+        assert.equal(updates.length, 0);
         assert.equal(batchUpdates.length, 1);
+        const requests = batchUpdates[0].requestBody.requests;
+        assert.deepEqual(requests[0].updateCells.rows[0].values, [
+            { userEnteredValue: { numberValue: 6 } },
+            { userEnteredValue: { numberValue: 9 } }
+        ]);
+        assert.equal(requests[2].repeatCell.cell.userEnteredValue.numberValue, 1);
+        assert.match(requests[2].repeatCell.cell.note, /Alice/);
+        assert.equal(requests[2].repeatCell.fields, 'userEnteredValue,note');
     } finally {
         state.sheetsClient = originalSheetsClient;
         config.SPREADSHEET_ID = originalSpreadsheetId;
@@ -162,9 +141,9 @@ test('decrementSheetRegistration keeps the remaining registrants in the note whe
         );
 
         assert.equal(result && result.status, 'ok');
-        assert.equal(updates.length, 1);
+        assert.equal(updates.length, 0);
         assert.equal(batchUpdates.length, 1);
-        const note = batchUpdates[0].requestBody.requests[0].repeatCell.cell.note;
+        const note = batchUpdates[0].requestBody.requests[1].repeatCell.cell.note;
         assert.match(note, /Зареєстровано:\s*2/);
         assert.match(note, /Bob/);
         assert.match(note, /Carol/);

@@ -1418,24 +1418,6 @@ async function decrementSheetRegistration(event, registrantProfile) {
             eventId: event.id
         });
 
-        await retryRequest(() => state.sheetsClient.spreadsheets.values.update({
-            spreadsheetId: config.SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`,
-            valueInputOption: 'USER_ENTERED',
-            requestBody: { values: [[String(nextRemaining), String(nextRegistrations)]] }
-        }));
-
-        const verifiedResponse = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
-            spreadsheetId: config.SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
-        }));
-        const verifiedRow = (verifiedResponse.data && verifiedResponse.data.values || [])[0] || [];
-        const verifiedRemaining = parseInt(verifiedRow[0] || '0', 10) || 0;
-        const verifiedRegistrations = parseInt(verifiedRow[1] || '0', 10) || 0;
-        if (verifiedRemaining !== nextRemaining || verifiedRegistrations !== nextRegistrations) {
-            throw new Error(`Після відписки не підтверджено D/E: очікувалось ${nextRemaining}/${nextRegistrations}, отримано ${verifiedRemaining}/${verifiedRegistrations}`);
-        }
-
         const existingCanceledNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'G');
         const canceledSections = parseScheduleNoteSections(existingCanceledNote);
         const canceledEntries = Array.isArray(canceledSections.canceled) ? canceledSections.canceled.slice() : [];
@@ -1452,41 +1434,58 @@ async function decrementSheetRegistration(event, registrantProfile) {
         if (!alreadyInCanceledNote) canceledEntries.push(removedRegistrant);
         const canceledNote = buildCanceledNoteFromList(canceledEntries, event.id);
         const sheetId = await getSheetIdByTitle(config.SPREADSHEET_ID, match.scheduleSheet);
-        if (sheetId !== null && sheetId !== undefined) {
-            await retryRequest(() => state.sheetsClient.spreadsheets.batchUpdate({
-                spreadsheetId: config.SPREADSHEET_ID,
-                requestBody: {
-                    requests: [
-                        {
-                            repeatCell: {
-                                range: {
-                                    sheetId,
-                                    startRowIndex: match.rowIndex,
-                                    endRowIndex: match.rowIndex + 1,
-                                    startColumnIndex: 4,
-                                    endColumnIndex: 5
-                                },
-                                cell: { note: noteText },
-                                fields: 'note'
-                            }
-                        },
-                        {
-                            repeatCell: {
-                                range: {
-                                    sheetId,
-                                    startRowIndex: match.rowIndex,
-                                    endRowIndex: match.rowIndex + 1,
-                                    startColumnIndex: 6,
-                                    endColumnIndex: 7
-                                },
-                                cell: { note: canceledNote },
-                                fields: 'note'
-                            }
-                        }
-                    ]
-                }
-            }));
+        if (sheetId === null || sheetId === undefined) {
+            throw new Error('Не вдалося знайти лист розкладу для скасування реєстрації');
         }
+        await retryRequest(() => state.sheetsClient.spreadsheets.batchUpdate({
+            spreadsheetId: config.SPREADSHEET_ID,
+            requestBody: {
+                requests: [
+                    {
+                        updateCells: {
+                            range: {
+                                sheetId,
+                                startRowIndex: match.rowIndex,
+                                endRowIndex: match.rowIndex + 1,
+                                startColumnIndex: 3,
+                                endColumnIndex: 5
+                            },
+                            rows: [{ values: [
+                                { userEnteredValue: { numberValue: nextRemaining } },
+                                { userEnteredValue: { numberValue: nextRegistrations } }
+                            ] }],
+                            fields: 'userEnteredValue'
+                        }
+                    },
+                    {
+                        repeatCell: {
+                            range: {
+                                sheetId,
+                                startRowIndex: match.rowIndex,
+                                endRowIndex: match.rowIndex + 1,
+                                startColumnIndex: 4,
+                                endColumnIndex: 5
+                            },
+                            cell: { note: noteText },
+                            fields: 'note'
+                        }
+                    },
+                    {
+                        repeatCell: {
+                            range: {
+                                sheetId,
+                                startRowIndex: match.rowIndex,
+                                endRowIndex: match.rowIndex + 1,
+                                startColumnIndex: 6,
+                                endColumnIndex: 7
+                            },
+                            cell: { userEnteredValue: { numberValue: canceledEntries.length }, note: canceledNote },
+                            fields: 'userEnteredValue,note'
+                        }
+                    }
+                ]
+            }
+        }));
 
         invalidateCache('schedule');
         event.registrations = nextRegistrations;

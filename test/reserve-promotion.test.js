@@ -41,10 +41,11 @@ async function withScheduleSheet({
   const originalSpreadsheetId = config.SPREADSHEET_ID;
   const originalCandidates = config.SCHEDULE_SHEET_CANDIDATES;
   const originalEvents = state.events;
-  const values = { remaining, registrations, reserveCount: reservists.length };
+  const values = { remaining, registrations, reserveCount: reservists.length, canceledCount: 0 };
   const notes = {
     registered: createRegisteredNote(registered, registeredReserve),
-    reserve: createReserveNote(reservists)
+    reserve: createReserveNote(reservists),
+    canceled: ''
   };
   const batchRequests = [];
   const event = {
@@ -77,6 +78,9 @@ async function withScheduleSheet({
         }
         if (range === 'Розклад!F1') {
           return { data: { sheets: [{ data: [{ rowData: [{ values: [{ note: notes.reserve }] }] }] }] } };
+        }
+        if (range === 'Розклад!G1') {
+          return { data: { sheets: [{ data: [{ rowData: [{ values: [{ note: notes.canceled }] }] }] }] } };
         }
         return { data: { sheets: [] } };
       },
@@ -124,6 +128,10 @@ async function withScheduleSheet({
             const column = request.repeatCell.range.startColumnIndex;
             if (column === 4) notes.registered = request.repeatCell.cell.note;
             if (column === 5) notes.reserve = request.repeatCell.cell.note;
+            if (column === 6) {
+              notes.canceled = request.repeatCell.cell.note;
+              values.canceledCount = request.repeatCell.cell.userEnteredValue.numberValue;
+            }
           }
         }
       }
@@ -600,6 +608,33 @@ test('regression: unsubscribing adds one free seat without auto-promoting reserv
     assert.doesNotMatch(notes.registered, /Reserve 1/);
     assert.doesNotMatch(notes.registered, /Registered 1\b/);
     assert.match(notes.reserve, /Резерв: 3/);
+  });
+});
+
+test('cancellation count matches the existing and new people in the G note', async () => {
+  const registered = makeRegisteredList(1);
+  await withScheduleSheet({ remaining: 0, registrations: 1, registered, reservists: [] }, async ({ event, values, notes }) => {
+    notes.canceled = 'Відписались: 1\n\n1. Earlier | 380501112233 | 99';
+    const result = await schedule.decrementSheetRegistration(event, registered[0]);
+    assert.equal(result.status, 'ok');
+    assert.equal(values.canceledCount, 2);
+    assert.match(notes.canceled, /Відписались: 2/);
+    assert.match(notes.canceled, /Earlier/);
+    assert.match(notes.canceled, /Registered 1/);
+    assert.doesNotMatch(notes.registered, /Earlier|Registered 1/);
+  });
+});
+
+test('failed cancellation batch leaves the counts and notes unchanged', async () => {
+  const registered = makeRegisteredList(1);
+  await withScheduleSheet({ remaining: 0, registrations: 1, registered, reservists: [], failBatchUpdate: true }, async ({ event, values, notes }) => {
+    const before = { ...notes };
+    const result = await schedule.decrementSheetRegistration(event, registered[0]);
+    assert.equal(result.status, 'failed');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 1);
+    assert.equal(values.canceledCount, 0);
+    assert.deepEqual(notes, before);
   });
 });
 

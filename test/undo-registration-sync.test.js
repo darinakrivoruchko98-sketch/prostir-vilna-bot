@@ -38,7 +38,12 @@ test('register → undo → note entry removed → repeated sync does not restor
           }
         },
         batchUpdate: async (request) => {
-          state.note = request.requestBody.requests[0].repeatCell.cell.note;
+          const [counts, registered, canceled] = request.requestBody.requests;
+          state.remaining = counts.updateCells.rows[0].values[0].userEnteredValue.numberValue;
+          state.registrations = counts.updateCells.rows[0].values[1].userEnteredValue.numberValue;
+          state.note = registered.repeatCell.cell.note;
+          state.canceledCount = canceled.repeatCell.cell.userEnteredValue.numberValue;
+          state.canceledNote = canceled.repeatCell.cell.note;
         }
       }
     },
@@ -91,6 +96,10 @@ test('register → undo → note entry removed → repeated sync does not restor
   delete ctx.userEventRegistrations['555'];
   await decrement(event, { name: 'Іра', phone: '380501112233' });
   assert.equal(state.note, 'Зареєстровано: 0\n\nСписок порожній');
+  assert.equal(state.remaining, 6);
+  assert.equal(state.registrations, 0);
+  assert.equal(state.canceledCount, 1);
+  assert.match(state.canceledNote, /Іра/);
 
   await sync();
   await sync({ forceRefresh: true });
@@ -143,6 +152,48 @@ test('a failed note read rejects the registration-note write instead of replacin
     /Sheets temporarily unavailable/
   );
   assert.deepEqual(writes, []);
+});
+
+test('server cancellation retries after a rejected batch without changing counts twice', async () => {
+  const state = { remaining: 0, registrations: 1, registered: 'Alice', canceled: 'Earlier', count: 1 };
+  let fail = true;
+  const context = {
+    SPREADSHEET_ID: 'sheet',
+    sheetsClient: { spreadsheets: {
+      values: { get: async () => ({ data: { values: [[state.remaining, state.registrations]] } }) },
+      batchUpdate: async ({ requestBody }) => {
+        if (fail) throw new Error('Sheets rejected the batch');
+        const [counts, registered, canceled] = requestBody.requests;
+        state.remaining = counts.updateCells.rows[0].values[0].userEnteredValue.numberValue;
+        state.registrations = counts.updateCells.rows[0].values[1].userEnteredValue.numberValue;
+        state.registered = registered.repeatCell.cell.note;
+        state.canceled = canceled.repeatCell.cell.note;
+        state.count = canceled.repeatCell.cell.userEnteredValue.numberValue;
+      }
+    } },
+    findScheduleRowByEvent: async () => ({ scheduleSheet: 's', rowIndex: 0 }),
+    getScheduleCellNote: async () => state.canceled,
+    parseScheduleNoteSections: () => ({ canceled: [{ name: 'Earlier', phone: '111', userId: '1' }] }),
+    normalizeRegistrantName: (value) => value,
+    normalizeRegistrantPhone: (value) => value,
+    normalizeRegistrantUserId: (value) => value,
+    buildCanceledNoteFromList: (entries) => entries.map((entry) => entry.name).join(', '),
+    updateScheduleRegistrationNote: async () => ({ note: 'empty', sheetId: 7 }),
+    invalidateCache() {},
+    console: { error() {} }
+  };
+  const decrement = new Function(
+    ...Object.keys(context),
+    `${extract('async function decrementSheetRegistrationUnlocked(', 'async function decrementSheetRegistration(')}; return decrementSheetRegistrationUnlocked;`
+  )(...Object.values(context));
+  const event = { id: 'event-1', seats: 1 };
+  const profile = { name: 'Alice', phone: '222', userId: '2' };
+
+  await assert.rejects(decrement(event, profile), /Sheets rejected the batch/);
+  assert.deepEqual(state, { remaining: 0, registrations: 1, registered: 'Alice', canceled: 'Earlier', count: 1 });
+  fail = false;
+  await decrement(event, profile);
+  assert.deepEqual(state, { remaining: 1, registrations: 0, registered: 'empty', canceled: 'Earlier, Alice', count: 2 });
 });
 
 test('a failed registration-note read never rolls schedule counts back from a stale snapshot', async () => {
