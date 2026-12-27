@@ -114,3 +114,12 @@ test('friend row identity never falls back to the person who registered her', as
 
   assert.equal(result.status, 'success');
 });
+
+test('main friend registration checks both main and reserve sheet state', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+
+  assert.match(source, /isRegistrantAlreadyInEventReserveNote\(evObj, registrantProfile\)/);
+  assert.match(source, /friendEventReserveRegistrations\[chatId\]/);
+});

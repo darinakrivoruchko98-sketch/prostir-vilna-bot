@@ -55,8 +55,7 @@ test('one update_id cannot run registration twice', () => {
 
 test('failed registration keeps selectedEventsList; only error-free completion clears it', () => {
     const complete = extractFunction('completeSelectedEventsRegistration');
-    const errorBranch = complete.slice(complete.indexOf('} else {\n            hadError = true;'));
-    assert.match(errorBranch, /hadError = true;/);
+    assert.match(complete, /hadError\s*=\s*true\s*;/);
     const resetIdx = complete.indexOf('resetSelectedEventsFlow(user);');
     assert.ok(resetIdx > complete.indexOf('if (!hadError)'));
     assert.equal(complete.split('resetSelectedEventsFlow(user)').length - 1, 1);

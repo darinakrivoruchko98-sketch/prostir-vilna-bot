@@ -61,7 +61,6 @@ test('all event registrations enforce the birth-year main/reserve rule', () => {
     assert.match(source, /Дякуємо за інтерес до заходів простору "Вільна"!/);
     assert.match(source, /Ви успішно зареєстровані на захід простору "Вільна"!/);
     assert.match(fs.readFileSync(path.join(__dirname, '..', 'src/sheets/schedule.js'), 'utf8'), /birthYear >= 1977/);
-    assert.match(fs.readFileSync(path.join(__dirname, '..', 'src/sheets/init.js'), 'utf8'), /reconcileBirthYearRegistrationLists/);
     const alternateSelectionHandler = fs.readFileSync(path.join(__dirname, '..', 'src/handlers/event-selection.js'), 'utf8');
     assert.match(alternateSelectionHandler, /isBirthYearEligibleForMainList\(registrantProfile\.birth\)/);
 });

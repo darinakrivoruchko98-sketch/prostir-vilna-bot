@@ -22,11 +22,11 @@ test('there is exactly one Telegram bot, using webhook instead of polling', () =
   assert.doesNotMatch(source, /\.launch\(/);
 });
 
-test('manual note sync has no separate 15s timer and runs from loadEventsFromSheet with a forced refresh only on heavy (changed or 60s) cycles', () => {
+test('manual note sync is disabled and has no separate 15s timer', () => {
   assert.doesNotMatch(source, /syncManualRegistrationsFromScheduleNotes\(\)\.catch/);
   assert.doesNotMatch(source, /}, 15 \* 1000\)/);
   const loader = between('async function loadEventsFromSheet() {', '/* ===== SAVE TO SHEET ===== */');
-  assert.match(loader, /syncManualRegistrationsFromScheduleNotes\(\{ forceRefresh: heavySyncDue \}\)/);
+  assert.doesNotMatch(loader, /syncManualRegistrationsFromScheduleNotes/);
 });
 
 test('schedule note index is cached instead of re-read on every call', () => {
@@ -34,18 +34,18 @@ test('schedule note index is cached instead of re-read on every call', () => {
   assert.match(fn, /withCache\('schedule-note-index'/);
 });
 
-test('reserve promotion in the refresh loop is skipped for events without reserve but kept otherwise', () => {
+test('automatic reserve promotion is disabled in the refresh loop', () => {
   const loader = between('async function loadEventsFromSheet() {', '/* ===== SAVE TO SHEET ===== */');
-  assert.match(loader, /if \(!\(Number\(event\.reserveCount\) > 0\)\) continue;[\s\S]*?promoteReserveRegistrantsForAvailableSeats\(event, availableSeats\)/);
+  assert.doesNotMatch(loader, /syncManualRegistrationsFromScheduleNotes/);
+  assert.doesNotMatch(loader, /promoteReserveRegistrantsForAvailableSeats/);
+  assert.doesNotMatch(loader, /reconcileScheduleNotesWithEvents/);
 });
 
-test('10s refresh is cheap: overlap guard, heavy note reads throttled to 60s, promotion retry throttled', () => {
+test('10s refresh is cheap: overlap guard and heavy note reads throttled to 60s', () => {
   assert.match(source, /const SCHEDULE_HEAVY_SYNC_INTERVAL_MS = 60 \* 1000;/);
   const loader = between('let loadEventsInProgress = false;', '/* ===== SAVE TO SHEET ===== */');
   assert.match(loader, /if \(loadEventsInProgress\) return;/);
-  assert.match(loader, /if \(heavySyncDue\) \{\s*await reconcileScheduleNotesWithEvents\(events\);/);
-  assert.match(loader, /reservePromotionAttempts/);
-  assert.match(loader, /promoteReserveRegistrantsForAvailableSeats\(event, availableSeats\)/);
+  assert.doesNotMatch(loader, /promoteReserveRegistrantsForAvailableSeats/);
   assert.doesNotMatch(source, /}, 15 \* 1000\)/);
 });
 

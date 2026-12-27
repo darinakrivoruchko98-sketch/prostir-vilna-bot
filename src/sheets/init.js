@@ -2,7 +2,6 @@ const state = require('../state');
 const config = require('../config');
 const { createAuthorizedSheetsClient } = require('./auth');
 const { parseEventFromRow } = require('../events/parser');
-const { promoteReserveRegistrantsIfNeeded, reconcileBirthYearRegistrationLists } = require('./schedule');
 const { withCache, invalidateCache } = require('./cache');
 
 async function loadEventsFromSheet() {
@@ -94,20 +93,6 @@ async function loadEventsFromSheet() {
             }
 
             seen.add(ev.id);
-            if (ev.date instanceof Date && ev.date > new Date()) {
-                try {
-                    await reconcileBirthYearRegistrationLists(ev);
-                } catch (reconcileErr) {
-                    console.error('⚠️ Не вдалося перевірити вікове правило реєстрації для заходу', ev.id, reconcileErr && reconcileErr.message ? reconcileErr.message : reconcileErr);
-                }
-            }
-            if (Number(ev.seats) > Number(ev.registrations)) {
-                try {
-                    await promoteReserveRegistrantsIfNeeded(ev);
-                } catch (promotionErr) {
-                    console.error('⚠️ Не вдалося автоматично перенести резерв для заходу', ev.id, promotionErr && promotionErr.message ? promotionErr.message : promotionErr);
-                }
-            }
             state.events.push(ev);
             console.log(`   📅 Завантажено: ${ev.name} | ${ev.date.toLocaleDateString('uk-UA')} | ${ev.seats} місць`);
         }

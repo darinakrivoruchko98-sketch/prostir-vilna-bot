@@ -807,6 +807,7 @@ function normalizeFriendRegistration(raw) {
 
     return {
         registrationKey: String(raw.registrationKey || buildFriendRegistrationKey(raw.eventId, registrantName, registrantPhone)),
+        friendChatId: String(raw.friendChatId || '').trim(),
         eventId: String(raw.eventId),
         eventName: String(raw.eventName || '').trim(),
         eventDate: parsedDate,
@@ -1551,6 +1552,7 @@ function saveReminderStateToDisk() {
 
                     return {
                         registrationKey,
+                        friendChatId: String(registration.friendChatId || ''),
                         eventId: String(registration.eventId || ''),
                         eventName: String(registration.eventName || ''),
                         eventDate: date.toISOString(),
@@ -1576,6 +1578,7 @@ function saveReminderStateToDisk() {
                 if (!serialized) return null;
                 return {
                     ...serialized,
+                    friendChatId: String(registration.friendChatId || ''),
                     registrationKey: String(registration.registrationKey || buildFriendRegistrationKey(
                         registration.eventId,
                         registration.registrantName,
@@ -3675,9 +3678,9 @@ async function incrementSheetRegistrationUnlocked(event, fallbackRegistrant) {
     try {
         const previousResponse = await sheetsClient.spreadsheets.values.get({
             spreadsheetId: SPREADSHEET_ID,
-            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
+            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:G${match.rowIndex + 1}`
         });
-        const previousValues = (previousResponse.data.values || [])[0] || ['', ''];
+        const previousValues = (previousResponse.data.values || [])[0] || ['', '', '', ''];
 
         const currentRemaining = Number(previousValues[0] ?? 0) || 0;
         const currentRegistrations = Number(previousValues[1] ?? 0) || 0;
@@ -3776,6 +3779,24 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         const remainingSeats = Math.max(0, parseInt(previousValues[0] || '0', 10) || 0) + 1;
         const sheetRegistrationsCount = Math.max(0, (parseInt(previousValues[1] || '0', 10) || 0) - 1);
         const registrationsCount = sheetRegistrationsCount;
+        const canceledResponse = await sheetsClient.spreadsheets.values.get({
+            spreadsheetId: SPREADSHEET_ID,
+            range: `${match.scheduleSheet}!G${match.rowIndex + 1}:G${match.rowIndex + 1}`
+        });
+        const canceledList = String(((canceledResponse.data.values || [])[0] || [])[0] || '').trim();
+        const canceledName = [
+            String(registrantProfile && registrantProfile.name || '').trim(),
+            String(registrantProfile && registrantProfile.phone || '').trim(),
+            String(registrantProfile && registrantProfile.userId || '').trim()
+        ].filter(Boolean).join(' | ');
+        if (!canceledName) {
+            throw new Error('Не вдалося визначити учасника для списку відписаних');
+        }
+        const canceledLines = canceledList
+            ? canceledList.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+            : [];
+        if (!canceledLines.includes(canceledName)) canceledLines.push(canceledName);
+        const nextCanceledList = canceledLines.join('\n');
         const noteUpdate = await updateScheduleRegistrationNote({
             scheduleSheet: match.scheduleSheet,
             rowIndex: match.rowIndex,
@@ -3818,6 +3839,21 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
                             },
                             cell: { note: noteUpdate.note },
                             fields: 'note'
+                        }
+                    },
+                    {
+                        updateCells: {
+                            range: {
+                                sheetId: noteUpdate.sheetId,
+                                startRowIndex: match.rowIndex,
+                                endRowIndex: match.rowIndex + 1,
+                                startColumnIndex: 6,
+                                endColumnIndex: 7
+                            },
+                            rows: [{ values: [
+                                { userEnteredValue: { stringValue: nextCanceledList } }
+                            ] }],
+                            fields: 'userEnteredValue'
                         }
                     }
                 ]
@@ -3982,12 +4018,12 @@ function stateHasSheetsClient() {
 // а рядки, які не вдалося розпізнати структурно, зберігаються "як є" (raw), щоб жодні
 // дані не губилися при подальшому перезаписі нотатки.
 function parseScheduleNoteSections(noteText) {
-    const sections = { registered: [], reserve: [] };
+    const sections = { registered: [], reserve: [], canceled: [] };
     const text = String(noteText || '').trim();
     if (!text) return sections;
 
     let currentSection = 'registered';
-    const seenBySection = { registered: new Set(), reserve: new Set() };
+    const seenBySection = { registered: new Set(), reserve: new Set(), canceled: new Set() };
     const lines = text
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -4001,6 +4037,10 @@ function parseScheduleNoteSections(noteText) {
 
         if (/^резерв\s*:/i.test(line)) {
             currentSection = 'reserve';
+            continue;
+        }
+        if (/^відписались\s*:/i.test(line)) {
+            currentSection = 'canceled';
             continue;
         }
 
@@ -4061,7 +4101,13 @@ function parseScheduleNoteSections(noteText) {
         if (userId) entry.userId = userId;
         if (raw) entry.raw = raw;
 
-        sections[currentSection === 'reserve' ? 'reserve' : 'registered'].push(entry);
+        if (currentSection === 'reserve') {
+            sections.reserve.push(entry);
+        } else if (currentSection === 'canceled') {
+            sections.canceled.push(entry);
+        } else {
+            sections.registered.push(entry);
+        }
     }
 
     return sections;
@@ -4365,21 +4411,15 @@ function formatRegistrantNoteLine(item, index) {
     return `${index + 1}. ${ageOverride}${name}${tail ? ` | ${tail}` : ''}`;
 }
 
-// reserveEntries дозволяє зберегти секцію "Резерв:" незмінною при перезаписі нотатки,
-// щоб оновлення списку зареєстрованих ніколи не стирало дані резерву.
-function buildRegistrantsNoteFromList(registrationsCount, registrants, eventId = '', reserveEntries = []) {
+// Нотатка колонки E призначена лише для основного списку зареєстрованих.
+// Резерв зберігається у колонці F, відписані — у колонці G.
+function buildRegistrantsNoteFromList(registrationsCount, registrants, eventId = '', reserveEntries = [], canceledEntries = []) {
     const safeRegistrants = Array.isArray(registrants) ? registrants : [];
     const derivedCount = Math.max(safeRegistrants.length, 0);
     const header = `Зареєстровано: ${derivedCount}`;
     const people = safeRegistrants.map((item, index) => formatRegistrantNoteLine(item, index));
 
     const parts = [people.length === 0 ? `${header}\n\nСписок порожній` : `${header}\n\n${people.join('\n')}`];
-
-    const safeReserve = Array.isArray(reserveEntries) ? reserveEntries : [];
-    if (safeReserve.length > 0) {
-        const reservePeople = safeReserve.map((item, index) => formatRegistrantNoteLine(item, index));
-        parts.push(`Резерв: ${safeReserve.length}\n\n${reservePeople.join('\n')}`);
-    }
 
     return ensureScheduleNoteEventIdTag(parts.join('\n\n'), eventId);
 }
@@ -5061,7 +5101,7 @@ async function removeRegistrantFromReserveUnlocked(event, registrantProfile) {
         await updateSheetReserveCount(event);
         await updateScheduleReserveNote({
             scheduleSheet: match.scheduleSheet,
-            rowIndex,
+            rowIndex: match.rowIndex,
             reserveCount: event.reserveCount,
             removeRegistrant: {
                 name: registrantProfile.name,
@@ -5225,7 +5265,20 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
         if (idx === -1) {
             throw new Error('[registration-note] cannot uniquely identify registrant to remove; cancellation was not applied');
         }
+        const removedRegistrant = registrants[idx];
         registrants.splice(idx, 1);
+        if (!Array.isArray(sections.canceled)) sections.canceled = [];
+        const canceledKey = [
+            normalizeRegistrantName(removedRegistrant && removedRegistrant.name),
+            normalizeRegistrantPhone(removedRegistrant && removedRegistrant.phone),
+            normalizeRegistrantUserId(removedRegistrant && removedRegistrant.userId)
+        ].join('|');
+        const alreadyCanceled = sections.canceled.some((item) => [
+            normalizeRegistrantName(item && item.name),
+            normalizeRegistrantPhone(item && item.phone),
+            normalizeRegistrantUserId(item && item.userId)
+        ].join('|') === canceledKey);
+        if (!alreadyCanceled) sections.canceled.push(removedRegistrant);
     } else if (fallbackRegistrant) {
         const candidateName = String((fallbackRegistrant && fallbackRegistrant.name) || '').trim();
         const candidatePhone = String((fallbackRegistrant && fallbackRegistrant.phone) || '').trim();
@@ -5260,7 +5313,8 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
         normalizedRegistrants.length,
         normalizedRegistrants,
         eventId,
-        sections.reserve
+        sections.reserve,
+        sections.canceled
     );
 
     console.log(`[registration-note] writing note to ${scheduleSheet}:${rowIndex + 1}`, {
@@ -5802,6 +5856,8 @@ async function startSelectedEventsRegistration(chatId, user, options = {}) {
 
 let sheetsClient = null;
 let sheetsRefreshInterval = null;
+let sheetsInitRetryTimer = null;
+let reminderSchedulerInterval = null;
 
 async function restoreRegistrationNotesToSheet() {
     let restored = 0;
@@ -5894,13 +5950,16 @@ async function initSheets() {
         sheetsClient = await createAuthorizedSheetsClient();
         // src/sheets/* (promotion з резерву) читає клієнт зі спільного state, а не з локальної змінної.
         sharedState.sheetsClient = sheetsClient;
+        if (sheetsInitRetryTimer) {
+            clearTimeout(sheetsInitRetryTimer);
+            sheetsInitRetryTimer = null;
+        }
 
         console.log("Google Sheets підключено ✅");
 
         // Початкове завантаження розкладу та періодичне оновлення
         try {
             await loadEventsFromSheet();
-            await restoreRegistrationNotesToSheet();
             await clearWeeklyScheduleRegistrationNotesIfNeeded();
         } catch (e) {
             console.error('Initial loadEventsFromSheet failed', e);
@@ -5923,18 +5982,27 @@ async function initSheets() {
         });
 
         // Запускаємо перевірку нагадувань щохвилини
-        setInterval(() => {
-            checkAndSendReminders().catch((error) => {
-                console.error('❌ Помилка перевірки нагадувань:', error);
-            });
-        }, 60 * 1000); // 1 хвилина
+        if (!reminderSchedulerInterval) {
+            reminderSchedulerInterval = setInterval(() => {
+                checkAndSendReminders().catch((error) => {
+                    console.error('❌ Помилка перевірки нагадувань:', error);
+                });
+            }, 60 * 1000); // 1 хвилина
+        }
 
         console.log('⏰ Система нагадувань активована (перевірка щохвилини; синхронізація нотаток виконується в loadEventsFromSheet)');
 
     } catch (err) {
         console.error("❌ Google Sheets не підключено:", err && err.message ? err.message : err);
         console.error("⚠️ Бот працює без Google Sheets. Перевірте credentials!");
-        // Не падаємо - сервер має працювати навіть без Sheets
+        if (!sheetsInitRetryTimer) {
+            sheetsInitRetryTimer = setTimeout(() => {
+                sheetsInitRetryTimer = null;
+                initSheets().catch((retryError) => {
+                    console.error("Google Sheets retry initialization error:", retryError);
+                });
+            }, 30000);
+        }
     }
 }
 
@@ -5979,13 +6047,20 @@ process.on('uncaughtException', (error) => {
 });
 
 // Graceful shutdown
-process.on('SIGTERM', () => {
-    console.log('SIGTERM signal received: closing HTTP server');
+function gracefulShutdown(signal) {
+    console.log(`${signal} signal received: closing HTTP server`);
+    if (sheetsRefreshInterval) clearInterval(sheetsRefreshInterval);
+    if (reminderSchedulerInterval) clearInterval(reminderSchedulerInterval);
+    if (dailyFeedbackTimer) clearInterval(dailyFeedbackTimer);
+    if (sheetsInitRetryTimer) clearTimeout(sheetsInitRetryTimer);
     server.close(() => {
         console.log('HTTP server closed');
         process.exit(0);
     });
-});
+    setTimeout(() => process.exit(1), 10000).unref();
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 /* ===== TEST EVENTS (for demo) ===== */
 // Приклади заходів для тестування
@@ -6256,7 +6331,8 @@ async function loadEventsFromSheetOnce() {
         }
 
         if (heavySyncDue) {
-            await reconcileScheduleNotesWithEvents(events);
+            // Нотатки не переміщуються та не перезаписуються автоматично.
+            // Кількість місць у колонках D/E змінюється тільки явною дією реєстрації або відписки.
         }
 
         const previousEvents = Array.from(previousEventsById.values());
@@ -6315,33 +6391,6 @@ async function loadEventsFromSheetOnce() {
             await notifyUsersAboutCancelledEvents(cancelledEvents);
         }
 
-        // Process explicit manual promotions before FIFO reserve promotion uses any newly available seats.
-        await syncManualRegistrationsFromScheduleNotes({ forceRefresh: heavySyncDue });
-
-        for (const event of events) {
-            const availableSeats = await getSeatsLeft(event.id);
-            if (availableSeats <= 0) continue;
-            // Без резерву промоція не потрібна — не робимо зайвих читань Sheets.
-            if (!(Number(event.reserveCount) > 0)) continue;
-
-            // Якщо стан не змінився і попередня спроба нічого не перенесла — не повторюємо частіше за хвилину.
-            const promotionSignature = `${event.seats}|${event.registrations}|${event.reserveCount}`;
-            const lastAttempt = reservePromotionAttempts.get(event.id);
-            if (lastAttempt && lastAttempt.signature === promotionSignature && (Date.now() - lastAttempt.at) < RESERVE_PROMOTION_RETRY_MS) {
-                continue;
-            }
-
-            try {
-                const promotedAny = await promoteReserveRegistrantsForAvailableSeats(event, availableSeats);
-                if (promotedAny) {
-                    reservePromotionAttempts.delete(event.id);
-                } else {
-                    reservePromotionAttempts.set(event.id, { signature: promotionSignature, at: Date.now() });
-                }
-            } catch (promotionError) {
-                console.error('⚠️ Не вдалося автоматично перенести резерв для заходу', event.id, promotionError && promotionError.message ? promotionError.message : promotionError);
-            }
-        }
 
         syncReminderRegistrationsWithEvents();
         if (heavySyncDue) {
@@ -6667,7 +6716,10 @@ async function restoreUserRegistrationsFromSheet(chatId, user) {
             userEventRegistrations[chatId] = [];
         }
 
-        const existingIds = new Set(userEventRegistrations[chatId].map((item) => item.eventId));
+        const existingIds = new Set([
+            ...(userEventRegistrations[chatId] || []).map((item) => item.eventId),
+            ...(userEventReserveRegistrations[chatId] || []).map((item) => item.eventId)
+        ]);
         const candidateEvents = [];
 
         for (const event of getAllEvents()) {
@@ -6711,22 +6763,24 @@ async function restoreUserRegistrationsFromSheet(chatId, user) {
                 continue;
             }
 
-            const reserves = parseReserveRegistrantsFromNote(noteText);
-            const inReserve = reserves.some((item) => isExactRegistrantMatch(item, normalizedName, normalizedPhone));
-            if (!inReserve) continue;
-
-            if (!userEventReserveRegistrations[chatId]) {
-                userEventReserveRegistrations[chatId] = [];
+            const reserveResult = await scheduleSheetUtils.getReserveRegistrantsForEvent(event);
+            if (reserveResult.status === 'ok') {
+                const inReserve = reserveResult.registrants.some((item) => isExactRegistrantMatch(item, normalizedName, normalizedPhone));
+                if (inReserve) {
+                    if (!userEventReserveRegistrations[chatId]) {
+                        userEventReserveRegistrations[chatId] = [];
+                    }
+                    userEventReserveRegistrations[chatId].push({
+                        eventId: event.id,
+                        eventName: event.name,
+                        eventDate: event.date,
+                        registrantName: profile.name,
+                        registrantPhone: profile.phone
+                    });
+                    existingIds.add(event.id);
+                    restoredCount += 1;
+                }
             }
-            userEventReserveRegistrations[chatId].push({
-                eventId: event.id,
-                eventName: event.name,
-                eventDate: event.date,
-                registrantName: profile.name,
-                registrantPhone: profile.phone
-            });
-            existingIds.add(event.id);
-            restoredCount += 1;
         }
 
         try {
@@ -7192,6 +7246,10 @@ async function registerForSelectedEventUnlocked(chatId, user, providedName, prov
         if (duplicateInSheet) {
             return { status: 'already-registered' };
         }
+        const duplicateInReserveSheet = await isRegistrantAlreadyInEventReserveNote(evObj, registrantProfile);
+        if (duplicateInReserveSheet) {
+            return { status: 'already-reserved' };
+        }
     }
     
     // Перевіряємо дублікати в пам'яті (не в таблиці)
@@ -7217,8 +7275,11 @@ async function registerForSelectedEventUnlocked(chatId, user, providedName, prov
             hasAvailableSeat: async () => (await getSeatsLeft(eventId)) > 0,
             isDuplicate: async () => {
                 if (evObj && await isRegistrantAlreadyInEventNote(evObj, registrantProfile)) return true;
-                return Array.isArray(friendEventRegistrations[chatId])
-                    && friendEventRegistrations[chatId].some((registration) => registration.registrationKey === friendRegistrationKey);
+                if (evObj && await isRegistrantAlreadyInEventReserveNote(evObj, registrantProfile)) return true;
+                if (Array.isArray(friendEventRegistrations[chatId])
+                    && friendEventRegistrations[chatId].some((registration) => registration.registrationKey === friendRegistrationKey)) return true;
+                return Array.isArray(friendEventReserveRegistrations[chatId])
+                    && friendEventReserveRegistrations[chatId].some((registration) => registration.registrationKey === friendRegistrationKey);
             },
             writeRegistrant: async (record) => appendRegistrationRow(record.friendChatId, Object.assign({}, options.friendProfile, {
                 name: record.friendName,
@@ -7291,6 +7352,7 @@ async function registerForSelectedEventUnlocked(chatId, user, providedName, prov
         if (!alreadyAdded) {
             friendEventRegistrations[chatId].push({
                 registrationKey: friendRegistrationKey,
+                friendChatId: String(registrantProfile.userId || friendRecord.friendChatId || '').trim(),
                 eventId,
                 eventName,
                 eventDate: evObj.date,
@@ -7431,6 +7493,7 @@ async function registerForSelectedEventReserveUnlocked(chatId, user, providedNam
         if (!exists) {
             friendEventReserveRegistrations[chatId].push({
                 registrationKey: friendRegistrationKey,
+                friendChatId: String(registrantProfile.userId || friendRecord.friendChatId || '').trim(),
                 eventId,
                 eventName,
                 eventDate: event.date,
@@ -7539,7 +7602,6 @@ async function unregisterFromEventUnlocked(chatId, eventId) {
             event.registrations += 1;
             throw error;
         }
-        await promoteReserveRegistrantsForAvailableSeatsUnlocked(event);
         console.log(`📝 Користувач ${chatId} відписаний від "${registration.eventName}" (місць +1)`);
     }
 
@@ -7604,7 +7666,7 @@ async function unregisterFriendFromEventUnlocked(chatId, registrationKey) {
 
         try {
             await decrementSheetRegistrationUnlocked(event, {
-                userId: String(chatId || ''),
+                userId: String(registration.friendChatId || ''),
                 name: String(registration.registrantName || '').trim(),
                 phone: String(registration.registrantPhone || '').trim()
             });
@@ -7612,7 +7674,6 @@ async function unregisterFriendFromEventUnlocked(chatId, registrationKey) {
             event.registrations += 1;
             throw error;
         }
-        await promoteReserveRegistrantsForAvailableSeatsUnlocked(event);
         console.log(`👭 Подругу відписано від "${registration.eventName}" (chatId=${chatId})`);
     }
 
@@ -7640,6 +7701,40 @@ async function unregisterFriendFromEvent(chatId, registrationKey) {
     const registrations = friendEventRegistrations[chatId] || [];
     const registration = registrations.find((item) => item.registrationKey === registrationKey);
     return withRegistrationLock(registration && registration.eventId, () => unregisterFriendFromEventUnlocked(chatId, registrationKey));
+}
+
+async function unregisterFriendFromReserveUnlocked(chatId, registrationKey) {
+    const registrations = friendEventReserveRegistrations[chatId] || [];
+    const regIndex = registrations.findIndex((registration) => registration.registrationKey === registrationKey);
+    if (regIndex === -1) {
+        return { status: 'not-found' };
+    }
+
+    const registration = registrations[regIndex];
+    const event = events.find((eventItem) => eventItem.id === registration.eventId);
+    if (!event) {
+        return { status: 'failed', eventName: registration.eventName, mode: 'reserve' };
+    }
+
+    const removed = await removeRegistrantFromReserveUnlocked(event, {
+        userId: String(registration.friendChatId || ''),
+        name: String(registration.registrantName || '').trim(),
+        phone: String(registration.registrantPhone || '').trim()
+    });
+    if (!removed) {
+        return { status: 'failed', eventName: registration.eventName, mode: 'reserve' };
+    }
+
+    registrations.splice(regIndex, 1);
+    if (registrations.length === 0) delete friendEventReserveRegistrations[chatId];
+    saveReminderStateToDisk();
+    return { status: 'ok', eventName: registration.eventName, mode: 'reserve', registrantName: registration.registrantName };
+}
+
+async function unregisterFriendFromReserve(chatId, registrationKey) {
+    const registrations = friendEventReserveRegistrations[chatId] || [];
+    const registration = registrations.find((item) => item.registrationKey === registrationKey);
+    return withRegistrationLock(registration && registration.eventId, () => unregisterFriendFromReserveUnlocked(chatId, registrationKey));
 }
 
 async function getUserWeeklyEvents(chatId, userProfile) {
@@ -8916,8 +9011,9 @@ async function processParsedEvents(parsedEvents) {
 
     async function handleFriendUnsubscribeIntent(chatId, user) {
         const registrations = friendEventRegistrations[chatId] || [];
+        const reserveRegistrations = friendEventReserveRegistrations[chatId] || [];
 
-        if (registrations.length === 0) {
+        if (registrations.length === 0 && reserveRegistrations.length === 0) {
             await bot.sendMessage(chatId, "👭 Наразі немає реєстрацій подруги для відписки.", {
                 reply_markup: {
                     keyboard: [
@@ -8930,7 +9026,11 @@ async function processParsedEvents(parsedEvents) {
         }
 
         const friendUnregButtonMap = {};
-        const buttons = registrations.map((registration, index) => {
+        const combinedEntries = [
+            ...registrations.map((registration) => ({ ...registration, mode: 'registration' })),
+            ...reserveRegistrations.map((registration) => ({ ...registration, mode: 'reserve' }))
+        ];
+        const buttons = combinedEntries.map((registration, index) => {
             const dateStr = registration.eventDate.toLocaleDateString('uk-UA', {
                 day: '2-digit',
                 month: '2-digit'
@@ -8940,8 +9040,12 @@ async function processParsedEvents(parsedEvents) {
                 minute: '2-digit'
             });
             const friendLabel = registration.registrantName ? ` — ${registration.registrantName}` : '';
-            const buttonText = `${index + 1}. ${registration.eventName}${friendLabel} (${dateStr} ${timeStr})`;
-            friendUnregButtonMap[buttonText] = registration.registrationKey;
+            const modeLabel = registration.mode === 'reserve' ? ' · резерв' : '';
+            const buttonText = `${index + 1}. ${registration.eventName}${friendLabel}${modeLabel} (${dateStr} ${timeStr})`;
+            friendUnregButtonMap[buttonText] = {
+                registrationKey: registration.registrationKey,
+                mode: registration.mode
+            };
             return [{ text: buttonText }];
         });
 
@@ -13387,8 +13491,13 @@ bot.on('message', async (msg) => {
     }
 
     if (user.context === 'friend-unregister' && user.friendUnregButtonMap && user.friendUnregButtonMap[text]) {
-        const registrationKey = user.friendUnregButtonMap[text];
-        const registration = (friendEventRegistrations[chatId] || []).find((item) => item.registrationKey === registrationKey);
+        const mapped = user.friendUnregButtonMap[text];
+        const registrationKey = typeof mapped === 'string' ? mapped : mapped.registrationKey;
+        const selectedMode = typeof mapped === 'string' ? 'registration' : (mapped.mode || 'registration');
+        const sourceList = selectedMode === 'reserve'
+            ? (friendEventReserveRegistrations[chatId] || [])
+            : (friendEventRegistrations[chatId] || []);
+        const registration = sourceList.find((item) => item.registrationKey === registrationKey);
 
         if (!registration) {
             bot.sendMessage(chatId, "❌ Реєстрацію подруги не знайдено.", {
@@ -13403,6 +13512,7 @@ bot.on('message', async (msg) => {
         }
 
         user.pendingFriendUnregKey = registrationKey;
+        user.pendingFriendUnregMode = selectedMode;
         user.pendingFriendUnregEventName = registration.eventName;
         user.pendingFriendRegistrantName = registration.registrantName;
 
@@ -13479,11 +13589,15 @@ bot.on('message', async (msg) => {
     }
 
     if (text === '✅ Так, відписати подругу' && user.pendingFriendUnregKey) {
-        const result = await unregisterFriendFromEvent(chatId, user.pendingFriendUnregKey);
+        const selectedMode = user.pendingFriendUnregMode === 'reserve' ? 'reserve' : 'registration';
+        const result = selectedMode === 'reserve'
+            ? await unregisterFriendFromReserve(chatId, user.pendingFriendUnregKey)
+            : await unregisterFriendFromEvent(chatId, user.pendingFriendUnregKey);
 
         delete user.pendingFriendUnregKey;
         delete user.pendingFriendUnregEventName;
         delete user.pendingFriendRegistrantName;
+        delete user.pendingFriendUnregMode;
         delete user.friendUnregButtonMap;
         user.context = null;
 

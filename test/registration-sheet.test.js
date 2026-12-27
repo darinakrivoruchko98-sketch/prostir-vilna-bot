@@ -19,6 +19,8 @@ function testScheduleNoteFormatting() {
   assert.equal(noIdEntry.userId, '');
   const rebuilt = buildScheduleNoteText({ registered: sections.registered, reserve: sections.reserve, registrationsCount: 1, eventId: 'test-event' });
   assert.ok(rebuilt.includes('Зареєстровано: 1'));
+  assert.doesNotMatch(rebuilt, /Резерв:/);
+  assert.doesNotMatch(rebuilt, /Відписались:/);
   assert.ok(rebuilt.includes('EVENT_ID:test-event'));
   console.log('registration-sheet.test.js: ok');
 }

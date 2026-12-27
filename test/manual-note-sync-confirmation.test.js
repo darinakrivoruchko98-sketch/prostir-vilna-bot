@@ -119,11 +119,9 @@ test('an automatic promotion does not trigger a second sheet update or notificat
   assert.equal(h.ctx.userEventRegistrations['555'][0].manualRegistrationSheetStatus, 'registered');
 });
 
-test('manual promotions are handled before automatic FIFO promotion uses remaining seats', () => {
+test('periodic schedule sync does not rewrite manual notes or promote reserve automatically', () => {
   const loader = extract('async function loadEventsFromSheetOnce() {', '/* ===== SAVE TO SHEET ===== */');
-  const manualSyncIndex = loader.indexOf('await syncManualRegistrationsFromScheduleNotes(');
-  const automaticPromotionIndex = loader.indexOf('await promoteReserveRegistrantsForAvailableSeats(event, availableSeats)');
-
-  assert.ok(manualSyncIndex >= 0);
-  assert.ok(automaticPromotionIndex > manualSyncIndex);
+  assert.doesNotMatch(loader, /syncManualRegistrationsFromScheduleNotes/);
+  assert.doesNotMatch(loader, /promoteReserveRegistrantsForAvailableSeats/);
+  assert.doesNotMatch(loader, /reconcileScheduleNotesWithEvents/);
 });

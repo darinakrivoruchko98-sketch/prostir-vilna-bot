@@ -326,7 +326,8 @@ function sanitizeAndDedupeRegistrants(list) {
 function parseScheduleNoteSections(noteText) {
     const sections = {
         registered: [],
-        reserve: []
+        reserve: [],
+        canceled: []
     };
 
     let currentSection = 'registered';
@@ -343,6 +344,10 @@ function parseScheduleNoteSections(noteText) {
         }
         if (/^Резерв\s*:/i.test(line)) {
             currentSection = 'reserve';
+            continue;
+        }
+        if (/^Відписались\s*:/i.test(line)) {
+            currentSection = 'canceled';
             continue;
         }
         if (/^Список порожній$/i.test(line)) continue;
@@ -396,6 +401,8 @@ function parseScheduleNoteSections(noteText) {
 
         if (currentSection === 'reserve') {
             sections.reserve.push(entry);
+        } else if (currentSection === 'canceled') {
+            sections.canceled.push(entry);
         } else {
             sections.registered.push(entry);
         }
@@ -404,17 +411,11 @@ function parseScheduleNoteSections(noteText) {
     return sections;
 }
 
-function buildScheduleNoteText({ registered = [], reserve = [], registrationsCount = 0, eventId = '' } = {}) {
+function buildScheduleNoteText({ registered = [], reserve = [], canceled = [], registrationsCount = 0, eventId = '' } = {}) {
     const safeRegisteredCount = Number.isFinite(Number(registrationsCount)) ? Number(registrationsCount) : 0;
     const cleanRegistered = sanitizeAndDedupeRegistrants(registered);
-    const registeredKeys = new Set(cleanRegistered.map((item) => registrantIdentityKey(item)).filter(Boolean));
-    const cleanReserve = sanitizeAndDedupeRegistrants(reserve).filter((item) => {
-        const key = registrantIdentityKey(item);
-        return !(key && registeredKeys.has(key));
-    });
 
     const registeredLines = cleanRegistered.map((item, index) => formatRegistrantLine(item, index));
-    const reserveLines = cleanReserve.map((item, index) => formatRegistrantLine(item, index));
     const effectiveRegisteredCount = registeredLines.length > 0 ? registeredLines.length : Math.max(safeRegisteredCount, 0);
 
     const parts = [];
@@ -422,10 +423,6 @@ function buildScheduleNoteText({ registered = [], reserve = [], registrationsCou
         parts.push(`Зареєстровано: ${effectiveRegisteredCount}\n\nСписок порожній`);
     } else {
         parts.push(`Зареєстровано: ${effectiveRegisteredCount}\n\n${registeredLines.join('\n')}`);
-    }
-
-    if (reserveLines.length > 0) {
-        parts.push(`Резерв: ${reserveLines.length}\n\n${reserveLines.join('\n')}`);
     }
 
     const noteText = parts.join('\n\n').trim();
@@ -1164,12 +1161,26 @@ async function updateScheduleRegistrationNote({ scheduleSheet, rowIndex, registr
             return;
         }
         const filtered = sections.registered.filter((_, index) => index !== registrantIndex);
+        if (!Array.isArray(sections.canceled)) sections.canceled = [];
+        const removedRegistrant = sections.registered[registrantIndex];
+        const removedCanceledKey = [
+            String(removedRegistrant && removedRegistrant.name || '').trim(),
+            String(removedRegistrant && removedRegistrant.phone || '').trim(),
+            String(removedRegistrant && removedRegistrant.userId || '').trim()
+        ].join('|');
+        const alreadyCanceled = sections.canceled.some((item) => [
+            String(item && item.name || '').trim(),
+            String(item && item.phone || '').trim(),
+            String(item && item.userId || '').trim()
+        ].join('|') === removedCanceledKey);
+        if (!alreadyCanceled) sections.canceled.push(removedRegistrant);
 
         const safeCount = Number.isFinite(Number(registrationsCount)) ? Number(registrationsCount) : 0;
         const displayCount = filtered.length > 0 ? filtered.length : Math.max(safeCount, 0);
         noteText = buildScheduleNoteText({
             registered: filtered,
             reserve: sections.reserve,
+            canceled: sections.canceled,
             registrationsCount: displayCount,
             eventId: eventId || extractScheduleNoteEventId(existingNote)
         });
@@ -1376,10 +1387,24 @@ async function decrementSheetRegistration(event, registrantProfile) {
             return { status: 'not-found' };
         }
         const filteredRegistered = sections.registered.filter((_, index) => index !== registrantIndex);
+        const removedRegistrant = sections.registered[registrantIndex];
+        if (!Array.isArray(sections.canceled)) sections.canceled = [];
+        const canceledIdentity = [
+            String(removedRegistrant && removedRegistrant.name || '').trim(),
+            String(removedRegistrant && removedRegistrant.phone || '').trim(),
+            String(removedRegistrant && removedRegistrant.userId || '').trim()
+        ].join('|');
+        const alreadyCanceled = sections.canceled.some((item) => [
+            String(item && item.name || '').trim(),
+            String(item && item.phone || '').trim(),
+            String(item && item.userId || '').trim()
+        ].join('|') === canceledIdentity);
+        if (!alreadyCanceled) sections.canceled.push(removedRegistrant);
 
         const noteText = buildScheduleNoteText({
             registered: filteredRegistered,
             reserve: sections.reserve,
+            canceled: sections.canceled,
             registrationsCount: nextRegistrations,
             eventId: event.id
         });
@@ -1391,24 +1416,53 @@ async function decrementSheetRegistration(event, registrantProfile) {
             requestBody: { values: [[String(nextRemaining), String(nextRegistrations)]] }
         }));
 
+        const canceledResp = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
+            spreadsheetId: config.SPREADSHEET_ID,
+            range: `${match.scheduleSheet}!G${match.rowIndex + 1}:G${match.rowIndex + 1}`
+        }));
+        const existingCanceled = String(((canceledResp.data && canceledResp.data.values || [])[0] || [])[0] || '').trim();
+        const canceledName = [
+            String(removedRegistrant && removedRegistrant.name || '').trim(),
+            String(removedRegistrant && removedRegistrant.phone || '').trim(),
+            String(removedRegistrant && removedRegistrant.userId || '').trim()
+        ].filter(Boolean).join(' | ');
+        const canceledLines = existingCanceled
+            ? existingCanceled.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+            : [];
+        if (canceledName && !canceledLines.includes(canceledName)) canceledLines.push(canceledName);
         const sheetId = await getSheetIdByTitle(config.SPREADSHEET_ID, match.scheduleSheet);
-        if (sheetId !== null && sheetId !== undefined && String(existingNote || '').trim() !== String(noteText || '').trim()) {
+        if (sheetId !== null && sheetId !== undefined) {
             await retryRequest(() => state.sheetsClient.spreadsheets.batchUpdate({
                 spreadsheetId: config.SPREADSHEET_ID,
                 requestBody: {
-                    requests: [{
-                        repeatCell: {
-                            range: {
-                                sheetId,
-                                startRowIndex: match.rowIndex,
-                                endRowIndex: match.rowIndex + 1,
-                                startColumnIndex: 4,
-                                endColumnIndex: 5
-                            },
-                            cell: { note: noteText },
-                            fields: 'note'
+                    requests: [
+                        {
+                            repeatCell: {
+                                range: {
+                                    sheetId,
+                                    startRowIndex: match.rowIndex,
+                                    endRowIndex: match.rowIndex + 1,
+                                    startColumnIndex: 4,
+                                    endColumnIndex: 5
+                                },
+                                cell: { note: noteText },
+                                fields: 'note'
+                            }
+                        },
+                        {
+                            updateCells: {
+                                range: {
+                                    sheetId,
+                                    startRowIndex: match.rowIndex,
+                                    endRowIndex: match.rowIndex + 1,
+                                    startColumnIndex: 6,
+                                    endColumnIndex: 7
+                                },
+                                rows: [{ values: [{ userEnteredValue: { stringValue: canceledLines.join('\n') } }] }],
+                                fields: 'userEnteredValue'
+                            }
                         }
-                    }]
+                    ]
                 }
             }));
         }

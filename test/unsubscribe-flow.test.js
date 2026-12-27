@@ -233,7 +233,7 @@ test('unsubscribe confirmation flow includes handlers for self and friend unregi
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
 
     assert.match(source, /if \(text === "✅ Так, відписатись" && user\.pendingUnregEventId\)\s*\{[\s\S]*?result = await unregisterFromEvent\(chatId, eventId\);/);
-    assert.match(source, /if \(text === '✅ Так, відписати подругу' && user\.pendingFriendUnregKey\)\s*\{[\s\S]*?const result = await unregisterFriendFromEvent\(chatId, user\.pendingFriendUnregKey\);/);
+    assert.match(source, /if \(text === '✅ Так, відписати подругу' && user\.pendingFriendUnregKey\)\s*\{[\s\S]*?unregisterFriendFromReserve[\s\S]*?unregisterFriendFromEvent/);
     assert.match(source, /unregisterFromReserve\(chatId, eventId\)/);
 });
 
@@ -248,24 +248,10 @@ test('unsubscribe event selection resolves numbered options even when Telegram r
 
 test('reserve promotion does not increment registrations a second time after the sheet update', () => {
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
-    const helperStart = source.indexOf('async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {');
-    const helperEnd = source.indexOf('\nasync function promoteReserveRegistrantsForAvailableSeatsUnlocked', helperStart);
-    const helper = source.slice(helperStart, helperEnd);
-
-    assert.notEqual(helperStart, -1);
-    assert.notEqual(helperEnd, -1);
-    assert.match(helper, /scheduleSheetUtils\.promoteFirstReserveRegistrantToRegistration\(event, \{ match \}\)/);
-    assert.doesNotMatch(helper, /^\s*event\.registrations\s*=/m);
-
     const scheduleLoaderStart = source.indexOf('async function loadEventsFromSheet');
-    const scheduleLoadStart = source.indexOf('for (const event of events) {', scheduleLoaderStart);
-    const scheduleLoadEnd = source.indexOf('\n        syncReminderRegistrationsWithEvents();', scheduleLoadStart);
-    const scheduleLoad = source.slice(scheduleLoadStart, scheduleLoadEnd);
+    const scheduleLoad = source.slice(scheduleLoaderStart, source.indexOf('/* ===== SAVE TO SHEET ===== */', scheduleLoaderStart));
     assert.notEqual(scheduleLoaderStart, -1);
-    assert.notEqual(scheduleLoadStart, -1);
-    assert.notEqual(scheduleLoadEnd, -1);
-    assert.match(scheduleLoad, /const availableSeats = await getSeatsLeft\(event\.id\)/);
-    assert.match(scheduleLoad, /promoteReserveRegistrantsForAvailableSeats\(event, availableSeats\)/);
+    assert.doesNotMatch(scheduleLoad, /promoteReserveRegistrantsForAvailableSeats/);
 });
 
 

@@ -18,12 +18,15 @@ function createReserveNote(reservists) {
 }
 
 function createRegisteredNote(registrants, reserve = []) {
-  return schedule.buildScheduleNoteText({
+  const note = schedule.buildScheduleNoteText({
     registered: registrants,
     reserve,
     registrationsCount: registrants.length,
     eventId: fixtureEvent.id
   });
+  return reserve.length > 0
+    ? `${note}\n\nРезерв: ${reserve.length}\n\n${reserve.map((person, index) => `${index + 1}. ${person.name} | ${person.phone} | ${person.userId}`).join('\n')}`
+    : note;
 }
 
 async function withScheduleSheet({
@@ -466,7 +469,7 @@ test('regression: column D 0 -> 1 with one reservist promotes that person', asyn
   });
 });
 
-test('schedule refresh promotes the first reservist after column D is manually changed from 0 to 1', async () => {
+test('schedule refresh preserves manual D=1 and does not auto-promote reserve', async () => {
   const reservists = makeReserveQueue(2);
 
   await withScheduleSheet({ remaining: 0, registrations: 8, registered: makeRegisteredList(8), reservists }, async ({ values, notes }) => {
@@ -478,11 +481,10 @@ test('schedule refresh promotes the first reservist after column D is manually c
     values.remaining = 1;
     await sheets.loadEventsFromSheet();
 
-    assert.equal(values.remaining, 0);
-    assert.equal(values.registrations, 9);
-    assert.equal(values.reserveCount, 1);
-    assert.match(notes.registered, /Reserve 1/);
-    assert.doesNotMatch(notes.reserve, /Reserve 1/);
+    assert.equal(values.remaining, 1);
+    assert.equal(values.registrations, 8);
+    assert.equal(values.reserveCount, 2);
+    assert.doesNotMatch(notes.registered, /Reserve 1/);
     assert.match(notes.reserve, /Reserve 2/);
   });
 });
@@ -505,8 +507,7 @@ test('production Sheets refresh polls every 10 seconds and promotes from the ref
   assert.match(initSheets, /sheetsRefreshInterval = setInterval\(\(\) => \{[\s\S]*?loadEventsFromSheet\(\)/);
   assert.match(initSheets, /}, SCHEDULE_REFRESH_INTERVAL_MS\);/);
   assert.match(source, /const SCHEDULE_REFRESH_INTERVAL_MS = 10 \* 1000;/);
-  assert.match(loader, /const availableSeats = await getSeatsLeft\(event\.id\)/);
-  assert.match(loader, /promoteReserveRegistrantsForAvailableSeats\(event, availableSeats\)/);
+  assert.doesNotMatch(loader, /promoteReserveRegistrantsForAvailableSeats/);
 });
 
 test('regression: production server publishes the Sheets client and bot to the shared state used by schedule promotion', () => {
@@ -588,7 +589,7 @@ test('birth-year rule prevents 1970 reservist from automatic promotion', async (
   });
 });
 
-test('regression: unsubscribing adds one free seat and triggers reserve promotion', async () => {
+test('regression: unsubscribing adds one free seat without auto-promoting reserve', async () => {
   const registered = makeRegisteredList(10);
   const reservists = makeReserveQueue(3);
 
@@ -596,15 +597,9 @@ test('regression: unsubscribing adds one free seat and triggers reserve promotio
     await schedule.decrementSheetRegistration(event, registered[0]);
     assert.equal(values.remaining, 1);
     assert.equal(values.registrations, 9);
-
-    const result = await schedule.promoteReserveRegistrantsIfNeeded(event, 0);
-
-    assert.equal(result.promoted, 1);
-    assert.equal(values.remaining, 0);
-    assert.equal(values.registrations, 10);
-    assert.match(notes.registered, /Reserve 1/);
+    assert.doesNotMatch(notes.registered, /Reserve 1/);
     assert.doesNotMatch(notes.registered, /Registered 1\b/);
-    assert.match(notes.reserve, /Резерв: 2/);
+    assert.match(notes.reserve, /Резерв: 3/);
   });
 });
 
