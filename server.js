@@ -3812,26 +3812,30 @@ async function decrementSheetRegistrationUnlocked(event, registrantProfile) {
         if (!noteUpdate || !noteUpdate.note || noteUpdate.sheetId === null || noteUpdate.sheetId === undefined) {
             throw new Error('Не вдалося підготувати оновлення нотатки для скасування реєстрації');
         }
+        await sheetsClient.spreadsheets.values.update({
+            spreadsheetId: SPREADSHEET_ID,
+            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`,
+            valueInputOption: 'USER_ENTERED',
+            requestBody: {
+                values: [[String(remainingSeats), String(registrationsCount)]]
+            }
+        });
+
+        const verifiedResponse = await sheetsClient.spreadsheets.values.get({
+            spreadsheetId: SPREADSHEET_ID,
+            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
+        });
+        const verifiedValues = (verifiedResponse.data.values || [])[0] || ['', ''];
+        const verifiedRemaining = parseInt(verifiedValues[0] || '0', 10) || 0;
+        const verifiedRegistrations = parseInt(verifiedValues[1] || '0', 10) || 0;
+        if (verifiedRemaining !== remainingSeats || verifiedRegistrations !== registrationsCount) {
+            throw new Error(`Після відписки не підтверджено D/E: очікувалось ${remainingSeats}/${registrationsCount}, отримано ${verifiedRemaining}/${verifiedRegistrations}`);
+        }
+
         await sheetsClient.spreadsheets.batchUpdate({
             spreadsheetId: SPREADSHEET_ID,
             requestBody: {
                 requests: [
-                    {
-                        updateCells: {
-                            range: {
-                                sheetId: noteUpdate.sheetId,
-                                startRowIndex: match.rowIndex,
-                                endRowIndex: match.rowIndex + 1,
-                                startColumnIndex: 3,
-                                endColumnIndex: 5
-                            },
-                            rows: [{ values: [
-                                { userEnteredValue: { numberValue: remainingSeats } },
-                                { userEnteredValue: { numberValue: registrationsCount } }
-                            ] }],
-                            fields: 'userEnteredValue'
-                        }
-                    },
                     {
                         repeatCell: {
                             range: {

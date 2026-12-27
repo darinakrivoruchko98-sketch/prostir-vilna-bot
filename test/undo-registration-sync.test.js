@@ -21,7 +21,7 @@ test('afisha "❌ Відмінити реєстрацію" button reaches the re
 });
 
 test('register → undo → note entry removed → repeated sync does not restore the registration', async () => {
-  const state = { note: 'Іра | 380501112233', noteReads: 0 };
+  const state = { note: 'Іра | 380501112233', noteReads: 0, remaining: 5, registrations: 1 };
   let restoreCalls = 0;
   const event = { id: 'e1', name: 'Захід', date: new Date(Date.now() + 86400000), registrations: 1 };
   const ctx = {
@@ -30,10 +30,15 @@ test('register → undo → note entry removed → repeated sync does not restor
     sheetsClient: {
       spreadsheets: {
         values: {
-          get: async () => ({ data: { values: [['5', '1']] } })
+          get: async () => ({ data: { values: [[String(state.remaining), String(state.registrations)]] } }),
+          update: async (request) => {
+            const row = request.requestBody.values[0];
+            state.remaining = Number(row[0]);
+            state.registrations = Number(row[1]);
+          }
         },
         batchUpdate: async (request) => {
-          state.note = request.requestBody.requests[1].repeatCell.cell.note;
+          state.note = request.requestBody.requests[0].repeatCell.cell.note;
         }
       }
     },

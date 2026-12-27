@@ -16,11 +16,28 @@ test('unregistered participants are written to the G cell note instead of G cell
     assert.match(scheduleSource, /cell:\s*\{\s*note:\s*canceledNote\s*\}/);
 });
 
+test('server cancellation updates D/E separately and verifies the written seat counts', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const serverSource = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+    const fn = serverSource.slice(
+        serverSource.indexOf('async function decrementSheetRegistrationUnlocked'),
+        serverSource.indexOf('async function decrementSheetRegistration(')
+    );
+
+    assert.match(fn, /spreadsheets\.values\.update/);
+    assert.match(fn, /range:\s*`\$\{match\.scheduleSheet\}!D\$\{match\.rowIndex \+ 1\}:E\$\{match\.rowIndex \+ 1\}`/);
+    assert.match(fn, /verifiedRemaining !== remainingSeats/);
+    assert.match(fn, /verifiedRegistrations !== registrationsCount/);
+});
+
 test('decrementSheetRegistration removes a registrant from the schedule note and updates counts', async () => {
     const originalSheetsClient = state.sheetsClient;
     const originalSpreadsheetId = config.SPREADSHEET_ID;
     const updates = [];
     const batchUpdates = [];
+    let remaining = 5;
+    let registrations = 10;
 
     state.sheetsClient = {
         spreadsheets: {
@@ -42,12 +59,15 @@ test('decrementSheetRegistration removes a registrant from the schedule note and
                         return { data: { values: [['2026-08-11', '18:00', 'Test Event', '5', '10']] } };
                     }
                     if (args && args.range && args.range.includes('D1:E1')) {
-                        return { data: { values: [['5', '10']] } };
+                        return { data: { values: [[String(remaining), String(registrations)]] } };
                     }
                     return { data: { values: [] } };
                 },
                 update: async (args) => {
                     updates.push(args);
+                    const row = args.requestBody.values[0];
+                    remaining = Number(row[0]);
+                    registrations = Number(row[1]);
                 }
             },
             batchUpdate: async (args) => {
@@ -94,6 +114,8 @@ test('decrementSheetRegistration keeps the remaining registrants in the note whe
     const originalSpreadsheetId = config.SPREADSHEET_ID;
     const updates = [];
     const batchUpdates = [];
+    let remaining = 5;
+    let registrations = 6;
 
     state.sheetsClient = {
         spreadsheets: {
@@ -115,12 +137,15 @@ test('decrementSheetRegistration keeps the remaining registrants in the note whe
                         return { data: { values: [['2026-08-11', '18:00', 'Test Event', '5', '6']] } };
                     }
                     if (args && args.range && args.range.includes('D1:E1')) {
-                        return { data: { values: [['5', '6']] } };
+                        return { data: { values: [[String(remaining), String(registrations)]] } };
                     }
                     return { data: { values: [] } };
                 },
                 update: async (args) => {
                     updates.push(args);
+                    const row = args.requestBody.values[0];
+                    remaining = Number(row[0]);
+                    registrations = Number(row[1]);
                 }
             },
             batchUpdate: async (args) => {

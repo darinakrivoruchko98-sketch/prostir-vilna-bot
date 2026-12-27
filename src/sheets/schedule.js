@@ -1425,6 +1425,17 @@ async function decrementSheetRegistration(event, registrantProfile) {
             requestBody: { values: [[String(nextRemaining), String(nextRegistrations)]] }
         }));
 
+        const verifiedResponse = await retryRequest(() => state.sheetsClient.spreadsheets.values.get({
+            spreadsheetId: config.SPREADSHEET_ID,
+            range: `${match.scheduleSheet}!D${match.rowIndex + 1}:E${match.rowIndex + 1}`
+        }));
+        const verifiedRow = (verifiedResponse.data && verifiedResponse.data.values || [])[0] || [];
+        const verifiedRemaining = parseInt(verifiedRow[0] || '0', 10) || 0;
+        const verifiedRegistrations = parseInt(verifiedRow[1] || '0', 10) || 0;
+        if (verifiedRemaining !== nextRemaining || verifiedRegistrations !== nextRegistrations) {
+            throw new Error(`Після відписки не підтверджено D/E: очікувалось ${nextRemaining}/${nextRegistrations}, отримано ${verifiedRemaining}/${verifiedRegistrations}`);
+        }
+
         const existingCanceledNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'G');
         const canceledSections = parseScheduleNoteSections(existingCanceledNote);
         const canceledEntries = Array.isArray(canceledSections.canceled) ? canceledSections.canceled.slice() : [];
