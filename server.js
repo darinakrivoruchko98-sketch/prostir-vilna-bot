@@ -37,6 +37,7 @@ const { findRegisteredEventsFromPersonalRows } = require('./src/utils/reminder-r
 const scheduleSheetUtils = require('./src/sheets/schedule');
 const registrationSheetUtils = require('./src/sheets/registration');
 const {
+    parseBirthYear,
     isBirthYearReserveOnly,
     isBirthYearEligibleForMainList
 } = require('./src/utils/birth-registration-rule');
@@ -4692,8 +4693,10 @@ function parseReserveRegistrantsFromNote(noteText) {
         const parts = cleaned.split('|').map((part) => String(part || '').trim());
         const name = String(parts[0] || '').trim();
         const phone = String(parts[1] || '').trim();
-        const userId = String(parts[2] || '').trim();
-        const birth = String(parts[3] || '').trim();
+        const third = String(parts[2] || '').trim();
+        const thirdIsBirth = parts.length === 3 && /[./-]/.test(third) && parseBirthYear(third) !== null;
+        const userId = thirdIsBirth ? '' : third;
+        const birth = thirdIsBirth ? third : String(parts[3] || '').trim();
 
         if (!name && !phone && !userId) {
             continue;
@@ -4863,7 +4866,8 @@ function buildReserveNoteFromList(reserveCount, reservists, eventId = '') {
         const phone = String(item.phone || '').trim();
         const userId = String(item.userId || '').trim();
         const birth = String(item.birth || '').trim();
-        const identityTail = [phone, userId, birth].filter(Boolean).join(' | ');
+        const identityTail = birth ? [phone, userId, birth].join(' | ')
+            : (userId ? [phone, userId].join(' | ') : phone);
         return `${index + 1}. ${name}${identityTail ? ` | ${identityTail}` : ''}`;
     });
 
@@ -5146,7 +5150,7 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {
     // користувача, якого дійсно було видалено з резерву в таблиці (без гонки при паралелізмі).
     let promotionResult;
     try {
-        promotionResult = await scheduleSheetUtils.promoteFirstReserveRegistrantToRegistration(event, { match });
+        promotionResult = await scheduleSheetUtils.promoteFirstReserveRegistrantToRegistration(event, { match, notify: false });
     } catch (error) {
         logger.warn('Reserve promotion failed; keeping the open seat and reserve entry for retry', event.id, error && error.message ? error.message : error);
         return false;
@@ -5157,6 +5161,26 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {
 
     const promoted = promotionResult.promoted;
     const promotedChatId = Number(String(promoted.userId || '').trim());
+
+    for (const [ownerId, registrations] of Object.entries(friendEventReserveRegistrations)) {
+        const index = registrations.findIndex((entry) => {
+            if (entry.eventId !== event.id) return false;
+            const friendId = normalizeRegistrantUserId(entry.friendChatId);
+            const promotedId = normalizeRegistrantUserId(promoted.userId);
+            if (friendId && promotedId) return friendId === promotedId;
+            const name = normalizeRegistrantName(entry.registrantName);
+            const phone = normalizeRegistrantPhone(entry.registrantPhone);
+            return Boolean(name && phone && name === normalizeRegistrantName(promoted.name)
+                && phone === normalizeRegistrantPhone(promoted.phone));
+        });
+        if (index === -1) continue;
+        const [registration] = registrations.splice(index, 1);
+        if (registrations.length === 0) delete friendEventReserveRegistrations[ownerId];
+        if (!friendEventRegistrations[ownerId]) friendEventRegistrations[ownerId] = [];
+        if (!friendEventRegistrations[ownerId].some((entry) => entry.registrationKey === registration.registrationKey)) {
+            friendEventRegistrations[ownerId].push(registration);
+        }
+    }
 
     if (Number.isFinite(promotedChatId) && promotedChatId > 0) {
         if (!userEventRegistrations[promotedChatId]) {
@@ -5183,8 +5207,6 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {
         if (userEventReserveRegistrations[promotedChatId].length === 0) {
             delete userEventReserveRegistrations[promotedChatId];
         }
-        saveReminderStateToDisk();
-
         try {
             await bot.sendMessage(promotedChatId,
                 'Вітаємо!\n\nВи успішно зареєстровані на захід простору "Вільна"!\n\nЧекаємо на вас! До зустрічі!', {
@@ -5197,6 +5219,7 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event) {
             console.error(`❌ Не вдалося надіслати повідомлення про переведення з резерву (chatId=${promotedChatId}):`, error && error.message ? error.message : error);
         }
     }
+    saveReminderStateToDisk();
 
     return true;
 }
@@ -6203,6 +6226,36 @@ let lastScheduleSignature = '';
 let lastHeavyScheduleSyncAt = 0;
 const reservePromotionAttempts = new Map();
 
+async function processReservePromotions(refreshedEvents) {
+    const now = Date.now();
+    for (const event of refreshedEvents) {
+        if (!event || !event.id || !(event.date instanceof Date) || event.date.getTime() <= now) continue;
+        const capacity = Math.max(0, Number(event.seats) || 0);
+        const available = Math.max(0, capacity - (Number(event.registrations) || 0));
+        const reserveCount = Math.max(0, Number(event.reserveCount) || 0);
+        const previous = reservePromotionAttempts.get(event.id);
+        const added = previous ? Math.max(0, capacity - previous.capacity) : available;
+        const pending = reserveCount ? Math.min(available, (previous ? previous.pending : 0) + added) : 0;
+        const attempt = { capacity, pending, date: event.date.getTime(), lastAttempt: added > 0 ? 0 : (previous && previous.lastAttempt || 0) };
+        reservePromotionAttempts.set(event.id, attempt);
+        if (!pending || (attempt.lastAttempt && now - attempt.lastAttempt < RESERVE_PROMOTION_RETRY_MS)) continue;
+
+        attempt.lastAttempt = now;
+        while (attempt.pending > 0) {
+            try {
+                if (!await promoteFirstReserveRegistrantToRegistration(event)) break;
+                attempt.pending -= 1;
+            } catch (error) {
+                console.error('⚠️ Не вдалося автоматично перенести резерв для заходу', event.id, error && error.message ? error.message : error);
+                break;
+            }
+        }
+    }
+    for (const [eventId, attempt] of reservePromotionAttempts) {
+        if (attempt.date <= now) reservePromotionAttempts.delete(eventId);
+    }
+}
+
 // Запобігає накладанню циклів при інтервалі 10 с, якщо попереднє оновлення ще триває.
 async function loadEventsFromSheet() {
     if (loadEventsInProgress) return;
@@ -6341,11 +6394,6 @@ async function loadEventsFromSheetOnce() {
             console.warn(`⚠️ Розклад прочитано, але заходів не знайдено. Перевірте дані у листі ${SCHEDULE_SHEET_NAME}.`);
         }
 
-        if (heavySyncDue) {
-            // Нотатки не переміщуються та не перезаписуються автоматично.
-            // Кількість місць у колонках D/E змінюється тільки явною дією реєстрації або відписки.
-        }
-
         const previousEvents = Array.from(previousEventsById.values());
         const eventRemap = buildLikelyEditedEventMap(previousEvents, events);
         const unmatchedPrevious = previousEvents.filter((event) => event && event.id && !eventRemap.has(event.id));
@@ -6403,6 +6451,7 @@ async function loadEventsFromSheetOnce() {
         }
 
 
+        await processReservePromotions(events);
         syncReminderRegistrationsWithEvents();
         if (heavySyncDue) {
             lastHeavyScheduleSyncAt = Date.now();

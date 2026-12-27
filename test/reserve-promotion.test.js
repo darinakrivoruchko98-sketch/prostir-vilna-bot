@@ -163,6 +163,181 @@ function makeReserveQueue(count) {
   }));
 }
 
+function createPromotionProcessor(promote) {
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
+  const start = source.indexOf('async function processReservePromotions(');
+  const end = source.indexOf('// Запобігає накладанню циклів', start);
+  assert.ok(start !== -1 && end !== -1);
+  const attempts = new Map();
+  const process = new Function(
+    'reservePromotionAttempts', 'RESERVE_PROMOTION_RETRY_MS', 'promoteFirstReserveRegistrantToRegistration', 'console',
+    `${source.slice(start, end)}; return processReservePromotions;`
+  )(attempts, 60000, promote, { error() {} });
+  return { process, attempts };
+}
+
+test('startup processes an existing open seat and preserves other registrant IDs', async () => {
+  const registered = [makeRegistered('Existing', '380111111111', '321')];
+  const reservists = makeReserveQueue(1);
+  await withScheduleSheet({ remaining: 1, registrations: 1, registered, reservists }, async ({ event, values, notes }) => {
+    event.date = new Date(Date.now() + 86400000);
+    const { process } = createPromotionProcessor(async (item) => {
+      const result = await schedule.promoteFirstReserveRegistrantToRegistration(item);
+      return Boolean(result && result.promoted);
+    });
+    await process([event]);
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 2);
+    assert.equal(values.reserveCount, 0);
+    assert.match(notes.registered, /Existing \| 380111111111 \| 321/);
+    assert.match(notes.registered, /Reserve 1 \| 380000000001 \| 100/);
+    assert.doesNotMatch(notes.reserve, /Reserve 1/);
+  });
+});
+
+test('manual capacity increase triggers promotion but a cancellation alone does not', async () => {
+  const reservists = makeReserveQueue(2);
+  await withScheduleSheet({ remaining: 0, registrations: 1, registered: makeRegisteredList(1), reservists }, async ({ event, values, notes }) => {
+    event.date = new Date(Date.now() + 86400000);
+    const { process } = createPromotionProcessor(async (item) => {
+      const result = await schedule.promoteFirstReserveRegistrantToRegistration(item);
+      return Boolean(result && result.promoted);
+    });
+    await process([event]);
+    values.remaining = 1;
+    event.seats += 1;
+    await process([event]);
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 2);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.registered, /Reserve 1/);
+
+    await schedule.decrementSheetRegistration(event, makeRegistered('Registered 1', '380111111100', '1'));
+    await process([event]);
+    assert.equal(values.remaining, 1);
+    assert.equal(values.registrations, 1);
+    assert.equal(values.reserveCount, 1);
+    assert.match(notes.reserve, /Reserve 2/);
+  });
+});
+
+test('production schedule loader detects a manual seat increase and moves an eligible reservist', async () => {
+  const reservists = makeReserveQueue(1);
+  await withScheduleSheet({ remaining: 0, registrations: 0, registered: [], reservists }, async ({ values, notes }) => {
+    const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
+    const start = source.indexOf('async function loadEventsFromSheetOnce()');
+    const end = source.indexOf('/* ===== SAVE TO SHEET ===== */', start);
+    const { process } = createPromotionProcessor(async (event) => {
+      const result = await schedule.promoteFirstReserveRegistrantToRegistration(event);
+      return Boolean(result && result.promoted);
+    });
+    const context = {
+      sheetsClient: { spreadsheets: { values: { get: async () => ({ data: { values: [
+        ['2030-01-01', '18:00', 'Test Event', values.remaining, values.registrations, values.reserveCount]
+      ] } }) } } },
+      SPREADSHEET_ID: 'sheet', SCHEDULE_SHEET_CANDIDATES: ['Розклад'], SCHEDULE_SHEET_NAME: 'Розклад',
+      sharedScheduleRows: new Map(), sheetsQuotaCooldownUntil: 0, SCHEDULE_HEAVY_SYNC_INTERVAL_MS: 60000,
+      parseEventFromRow: (row) => ({ event: {
+        id: fixtureEvent.id, name: 'Test Event', date: new Date(Date.now() + 86400000),
+        seats: row[3] + row[4], registrations: row[4], reserveCount: row[5]
+      }, nextDateContext: null }),
+      buildLikelyEditedEventMap: (previous, current) => new Map(previous.map((event) => [event.id, current.find((item) => item.id === event.id)])),
+      remapReminderRegistrationsToUpdatedEvents() {}, notifyUsersAboutEditedEvents: async () => {},
+      getScheduleEventSourceKey: (event) => event.id, notifyUsersAboutCancelledEvents: async () => {},
+      syncReminderRegistrationsWithEvents() {}, processReservePromotions: process,
+      noteSheetsQuotaError() {}, require, console: { log() {}, warn() {}, error(error) { throw error; } }
+    };
+    const load = new Function(
+      ...Object.keys(context),
+      `let events = [], lastLoggedScheduleSheet = '', lastScheduleSignature = '', lastHeavyScheduleSyncAt = 0;\n${source.slice(start, end)}\nreturn loadEventsFromSheetOnce;`
+    )(...Object.values(context));
+    await load();
+    assert.equal(values.remaining, 0);
+    values.remaining = 1;
+    await load();
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 1);
+    assert.equal(values.reserveCount, 0);
+    assert.match(notes.registered, /Reserve 1/);
+  });
+});
+
+test('a failed promotion is retried without losing the pending manual seat', async () => {
+  let calls = 0;
+  const event = { id: 'retry-event', date: new Date(Date.now() + 86400000), seats: 1, registrations: 0, reserveCount: 1 };
+  const { process, attempts } = createPromotionProcessor(async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('temporary error');
+    event.registrations = 1;
+    event.reserveCount = 0;
+    return true;
+  });
+  await process([event]);
+  assert.equal(calls, 1);
+  await process([event]);
+  assert.equal(calls, 1);
+  attempts.get(event.id).lastAttempt = 0;
+  await process([event]);
+  assert.equal(calls, 2);
+  assert.equal(event.registrations, 1);
+});
+
+test('a legacy reserve entry without a Telegram ID retains its birth date and can be promoted', async () => {
+  const reservists = [{ name: 'Friend', phone: '380501112233', userId: '', birth: '01.01.1985' }];
+  await withScheduleSheet({ remaining: 1, registrations: 0, registered: [], reservists }, async ({ event, values, notes }) => {
+    notes.reserve = 'Резерв: 1\n\n1. Friend | 380501112233 | 01.01.1985';
+    const result = await schedule.promoteFirstReserveRegistrantToRegistration(event);
+    assert.equal(result.promoted.name, 'Friend');
+    assert.equal(values.remaining, 0);
+    assert.equal(values.registrations, 1);
+    assert.match(notes.registered, /Friend \| 380501112233 \|  \| 01\.01\.1985/);
+  });
+});
+
+test('duplicate reserve entries stop promotion instead of being silently removed', async () => {
+  const reservists = makeReserveQueue(1);
+  await withScheduleSheet({ remaining: 1, registrations: 0, registered: [], reservists }, async ({ event, values, notes, batchRequests }) => {
+    notes.reserve = 'Резерв: 2\n\n1. Reserve 1 | 380000000001 | 100 | 01.01.1985\n2. Reserve 1 | 380000000001 | 100 | 01.01.1985';
+    const originalNote = notes.reserve;
+    await assert.rejects(schedule.promoteFirstReserveRegistrantToRegistration(event), /duplicate entries/);
+    assert.equal(values.remaining, 1);
+    assert.equal(values.registrations, 0);
+    assert.equal(notes.reserve, originalNote);
+    assert.equal(batchRequests.length, 0);
+  });
+});
+
+test('server promotion moves the matching friend record and sends one notification', async () => {
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server.js'), 'utf8');
+  const start = source.indexOf('async function promoteFirstReserveRegistrantToRegistrationUnlocked(');
+  const end = source.indexOf('async function promoteReserveRegistrantsForAvailableSeatsUnlocked(', start);
+  const sent = [];
+  const friend = { eventId: 'event-1', registrationKey: 'key-1', friendChatId: '100', registrantName: 'Friend', registrantPhone: '3801' };
+  const context = {
+    sheetsClient: {}, SPREADSHEET_ID: 'sheet',
+    findScheduleRowByEvent: async () => ({ scheduleSheet: 's', rowIndex: 0 }),
+    scheduleSheetUtils: { promoteFirstReserveRegistrantToRegistration: async (_, options) => {
+      assert.equal(options.notify, false);
+      return { promoted: { userId: '100', name: 'Friend', phone: '3801' } };
+    } },
+    userEventRegistrations: {}, userEventReserveRegistrations: { '100': [{ eventId: 'event-1' }] },
+    friendEventRegistrations: {}, friendEventReserveRegistrations: { owner: [friend] },
+    normalizeRegistrantUserId: (value) => String(value || ''),
+    normalizeRegistrantName: (value) => String(value || '').toLowerCase(),
+    normalizeRegistrantPhone: (value) => String(value || ''),
+    recordFeedbackCandidate() {}, saveReminderStateToDisk() {},
+    bot: { sendMessage: async (...args) => sent.push(args) },
+    getMainMenuKeyboard: () => [], logger: { warn() {} }, console
+  };
+  const promote = new Function(...Object.keys(context), `${source.slice(start, end)}; return promoteFirstReserveRegistrantToRegistrationUnlocked;`)(...Object.values(context));
+  assert.equal(await promote({ id: 'event-1', name: 'Event', date: new Date() }), true);
+  assert.equal(context.friendEventReserveRegistrations.owner, undefined);
+  assert.deepEqual(context.friendEventRegistrations.owner, [friend]);
+  assert.equal(context.userEventReserveRegistrations['100'], undefined);
+  assert.equal(context.userEventRegistrations['100'].length, 1);
+  assert.equal(sent.length, 1);
+});
+
 test('manual increase by two seats promotes exactly the first two of seven reservists', async () => {
   const registered = Array.from({ length: 10 }, (_, index) => makeRegistered(`Registered ${index + 1}`, `3801111111${String(index).padStart(2, '0')}`, String(index + 1)));
   const reservists = makeReserveQueue(7);
@@ -455,7 +630,7 @@ test('already registered reserve entries are skipped without duplicating their r
     assert.equal(values.remaining, 0);
     assert.equal(values.registrations, 2);
     assert.equal((notes.registered.match(/Reserve 1/g) || []).length, 1);
-    assert.doesNotMatch(notes.reserve, /Reserve 1/);
+    assert.match(notes.reserve, /Reserve 1/);
     assert.doesNotMatch(notes.registered, /Reserve 3/);
   });
 });
@@ -515,7 +690,7 @@ test('production Sheets refresh polls every 10 seconds and promotes from the ref
   assert.match(initSheets, /sheetsRefreshInterval = setInterval\(\(\) => \{[\s\S]*?loadEventsFromSheet\(\)/);
   assert.match(initSheets, /}, SCHEDULE_REFRESH_INTERVAL_MS\);/);
   assert.match(source, /const SCHEDULE_REFRESH_INTERVAL_MS = 10 \* 1000;/);
-  assert.doesNotMatch(loader, /promoteReserveRegistrantsForAvailableSeats/);
+  assert.match(loader, /await processReservePromotions\(events\)/);
 });
 
 test('regression: production server publishes the Sheets client and bot to the shared state used by schedule promotion', () => {

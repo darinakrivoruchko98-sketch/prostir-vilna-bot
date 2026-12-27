@@ -267,7 +267,7 @@ test('reserve promotion does not increment registrations a second time after the
     const scheduleLoaderStart = source.indexOf('async function loadEventsFromSheet');
     const scheduleLoad = source.slice(scheduleLoaderStart, source.indexOf('/* ===== SAVE TO SHEET ===== */', scheduleLoaderStart));
     assert.notEqual(scheduleLoaderStart, -1);
-    assert.doesNotMatch(scheduleLoad, /promoteReserveRegistrantsForAvailableSeats/);
+    assert.match(scheduleLoad, /await processReservePromotions\(events\)/);
 });
 
 

@@ -231,7 +231,10 @@ function formatRegistrantLine(item, index) {
     const name = item.name || `user ${item.userId}`;
     const phone = item.phone || 'без номера';
     const ageOverride = item.ageOverride === true ? '[ВІКОВИЙ ВИНЯТОК] ' : '';
-    return `${index + 1}. ${ageOverride}${name}${phone ? ` | ${phone}` : ''}`;
+    const userId = String(item.userId || '').trim();
+    const birth = String(item.birth || '').trim();
+    const identity = birth ? ` | ${userId} | ${birth}` : (userId ? ` | ${userId}` : '');
+    return `${index + 1}. ${ageOverride}${name} | ${phone}${identity}`;
 }
 
 function registrantIdentityKey(item) {
@@ -306,6 +309,7 @@ function sanitizeAndDedupeRegistrants(list) {
             userId: String((raw && raw.userId) || '').trim(),
             name: String((raw && raw.name) || '').trim(),
             phone: String((raw && raw.phone) || '').trim(),
+            birth: String((raw && raw.birth) || '').trim(),
             raw: String((raw && raw.raw) || '').trim(),
             ageOverride: raw && raw.ageOverride === true
         };
@@ -362,6 +366,7 @@ function parseScheduleNoteSections(noteText) {
         let markedName = '';
         let rawPhone = '';
         let rawUserId = '';
+        let birth = '';
         if (fields.length > 1) {
             [markedName, rawPhone] = fields;
             const thirdField = String(fields[2] || '').trim();
@@ -370,6 +375,7 @@ function parseScheduleNoteSections(noteText) {
             if (fields.length > 3 || !thirdFieldLooksLikeBirth) {
                 rawUserId = thirdField;
             }
+            birth = fields.length > 3 ? String(fields[3] || '').trim() : (thirdFieldLooksLikeBirth ? thirdField : '');
         } else {
             const legacyMatch = cleanedLine.match(/^(.*?)\s+(?:—|–|-)\s+(.+?)\s*$/);
             if (legacyMatch) {
@@ -393,6 +399,7 @@ function parseScheduleNoteSections(noteText) {
             userId: rawUserId || (userMatch ? String(userMatch[1] || '').trim() : ''),
             name: userMatch ? '' : rawName,
             phone: /^без\s+номера$/i.test(rawPhone) ? '' : rawPhone,
+            birth,
             ageOverride
         };
         if (!(entry.userId || entry.name || entry.phone)) {
@@ -513,7 +520,7 @@ async function getScheduleCellNote(scheduleSheet, rowIndex, columnLetter = 'E') 
     return (cell && typeof cell.note === 'string') ? cell.note : '';
 }
 
-function parseReserveRegistrantsFromNote(noteText) {
+function parseReserveRegistrantsFromNote(noteText, { preserveDuplicates = false } = {}) {
     const text = String(noteText || '').trim();
     if (!text) return [];
 
@@ -535,13 +542,15 @@ function parseReserveRegistrantsFromNote(noteText) {
         const parts = cleaned.split('|').map((part) => String(part || '').trim());
         const name = String(parts[0] || '').trim();
         const phone = String(parts[1] || '').trim();
-        const userId = String(parts[2] || '').trim();
-        const birth = String(parts[3] || '').trim();
+        const third = String(parts[2] || '').trim();
+        const thirdIsBirth = parts.length === 3 && /[./-]/.test(third) && parseBirthYear(third) !== null;
+        const userId = thirdIsBirth ? '' : third;
+        const birth = thirdIsBirth ? third : String(parts[3] || '').trim();
 
         if (!name && !phone && !userId) continue;
 
         const key = `${normalizeRegistrantName(name)}|${normalizeRegistrantPhone(phone)}|${normalizeRegistrantUserId(userId)}`;
-        if (seen.has(key)) continue;
+        if (!preserveDuplicates && seen.has(key)) continue;
         seen.add(key);
         reservists.push({ name, phone, userId, birth });
     }
@@ -549,9 +558,9 @@ function parseReserveRegistrantsFromNote(noteText) {
     return reservists;
 }
 
-async function getEffectiveReserveRegistrants(scheduleSheet, rowIndex) {
+async function getEffectiveReserveRegistrants(scheduleSheet, rowIndex, options = {}) {
     const reserveNote = await getScheduleCellNote(scheduleSheet, rowIndex, 'F');
-    const reserveFromF = parseReserveRegistrantsFromNote(reserveNote);
+    const reserveFromF = parseReserveRegistrantsFromNote(reserveNote, options);
     if (reserveFromF.length > 0) {
         return reserveFromF;
     }
@@ -569,7 +578,8 @@ function buildReserveNoteFromList(reserveCount, reservists, eventId = '') {
         const phone = String(item.phone || '').trim();
         const userId = String(item.userId || '').trim();
         const birth = String(item.birth || '').trim();
-        const identityTail = [phone, userId, birth].filter(Boolean).join(' | ');
+        const identityTail = birth ? [phone, userId, birth].join(' | ')
+            : (userId ? [phone, userId].join(' | ') : phone);
         return `${index + 1}. ${name}${identityTail ? ` | ${identityTail}` : ''}`;
     });
 
@@ -1579,10 +1589,25 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event, option
 
     const registeredNote = await getScheduleCellNote(match.scheduleSheet, match.rowIndex, 'E');
     const registeredSection = parseScheduleNoteSections(registeredNote);
-    const reservists = await getEffectiveReserveRegistrants(match.scheduleSheet, match.rowIndex);
+    if (sanitizeAndDedupeRegistrants(registeredSection.registered).length !== registeredSection.registered.length) {
+        throw new Error('Cannot safely rewrite registration note with duplicate or invalid entries');
+    }
+    const reservists = await getEffectiveReserveRegistrants(match.scheduleSheet, match.rowIndex, { preserveDuplicates: true });
     logger.info('[reserve-promotion] D=', currentRemainingSeats, 'reserve list=', reservists.map((r) => `${r.name}|${r.userId}`).join(', ') || '(empty)');
     if (reservists.length === 0) {
         return false;
+    }
+    const duplicateReserve = reservists.some((candidate, index) => reservists.slice(0, index).some((other) => {
+        const candidateId = normalizeRegistrantUserId(candidate.userId);
+        const otherId = normalizeRegistrantUserId(other.userId);
+        if (candidateId && otherId && candidateId === otherId) return true;
+        const name = normalizeRegistrantName(candidate.name);
+        const phone = normalizeRegistrantPhone(candidate.phone);
+        return Boolean(name && phone && name === normalizeRegistrantName(other.name)
+            && phone === normalizeRegistrantPhone(other.phone));
+    }));
+    if (duplicateReserve) {
+        throw new Error('Cannot safely promote from a reserve note with duplicate entries');
     }
 
     const isAlreadyRegistered = (candidate) => registeredSection.registered.some((registered) => {
@@ -1606,7 +1631,7 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event, option
     if (promotedIndex === -1) return false;
 
     const promoted = reservists[promotedIndex];
-    const remainingReserve = reservists.filter((candidate, index) => index !== promotedIndex && !isAlreadyRegistered(candidate));
+    const remainingReserve = reservists.filter((candidate, index) => index !== promotedIndex);
     const currentRegistrations = Math.max(0, parseInt(values[1] || '0', 10) || 0);
     const nextRemainingSeats = currentRemainingSeats - 1;
     const nextRegistrations = currentRegistrations + 1;
@@ -1689,7 +1714,7 @@ async function promoteFirstReserveRegistrantToRegistrationUnlocked(event, option
     event.reserveCount = remainingReserve.length;
     event.seats = currentRemainingSeats + currentRegistrations;
 
-    if (state.bot && typeof state.bot.sendMessage === 'function') {
+    if (options.notify !== false && state.bot && typeof state.bot.sendMessage === 'function') {
         const userId = String(promoted.userId || '').trim();
         if (userId) {
             try {
